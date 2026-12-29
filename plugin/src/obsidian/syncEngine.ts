@@ -64,6 +64,7 @@ export class ObsidianSyncEngine {
   private syncing = false;
   private applyingRemote = false;
   private recentlyApplied = new Map<string, number>();
+  private localDirty = true;
 
   public lastSummary: SyncRunSummary | null = null;
   public lastError = "";
@@ -78,6 +79,10 @@ export class ObsidianSyncEngine {
 
   isSyncing(): boolean {
     return this.syncing;
+  }
+
+  markLocalDirty(): void {
+    this.localDirty = true;
   }
 
   shouldIgnoreVaultEvent(rawPath: string): boolean {
@@ -182,6 +187,7 @@ export class ObsidianSyncEngine {
     snapshots: Record<string, LocalFileSnapshot>;
     bytesByPath: Map<string, Uint8Array>;
     skippedCount: number;
+    cacheUpdated: boolean;
   }> {
     const adapter = this.app.vault.adapter;
     const filterOpts = this.buildFilterOptions(settings);
@@ -189,6 +195,7 @@ export class ObsidianSyncEngine {
     const snapshots: Record<string, LocalFileSnapshot> = {};
     const bytesByPath = new Map<string, Uint8Array>();
     let skippedCount = 0;
+    let cacheUpdated = false;
 
     const recordFile = async (
       rawPath: string,
@@ -213,6 +220,7 @@ export class ObsidianSyncEngine {
         hash = encoded.hash;
         bytesByPath.set(path, encoded.bytes);
         state.hashCache[path] = { mtimeMs, size, hash };
+        cacheUpdated = true;
       }
 
       snapshots[path] = {
@@ -255,7 +263,7 @@ export class ObsidianSyncEngine {
       await walkConfig(configDir);
     }
 
-    return { snapshots, bytesByPath, skippedCount };
+    return { snapshots, bytesByPath, skippedCount, cacheUpdated };
   }
 
   private async loadEncodedBytes(
@@ -275,7 +283,7 @@ export class ObsidianSyncEngine {
     return encoded.bytes;
   }
 
-  async syncNow(): Promise<SyncRunSummary> {
+  async syncNow(forceFullScan = true): Promise<SyncRunSummary> {
     if (this.syncing) {
       throw new Error("Sync is already in progress");
     }
@@ -283,7 +291,7 @@ export class ObsidianSyncEngine {
     try {
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          const summary = await this.syncOnce();
+          const summary = await this.syncOnce(forceFullScan);
           this.lastSummary = summary;
           this.lastError = "";
           return summary;
@@ -301,6 +309,7 @@ export class ObsidianSyncEngine {
             st.baseManifest = {};
             st.hashCache = {};
             st.lastSyncAt = "";
+            this.localDirty = true;
             await this.persist();
             this.lastError = err.message;
             throw err;
@@ -315,7 +324,7 @@ export class ObsidianSyncEngine {
     }
   }
 
-  private async syncOnce(): Promise<SyncRunSummary> {
+  private async syncOnce(forceFullScan: boolean): Promise<SyncRunSummary> {
     const settings = this.getSettings();
     const state = this.getState();
     const client = this.buildClient();
@@ -332,6 +341,29 @@ export class ObsidianSyncEngine {
       throw new VaultDisconnectedError(settings.vaultId, "server_reset");
     }
 
+    // Zero-disk-I/O fast path for idle background polls:
+    // If no local vault events occurred and server rev is unchanged, skip disk scan and skip writing data.json.
+    if (
+      !forceFullScan &&
+      !this.localDirty &&
+      state.baseRev > 0 &&
+      remoteManifest.rev === state.baseRev
+    ) {
+      const trackedCount = Object.keys(state.baseManifest).length;
+      return {
+        rev: state.baseRev,
+        localScanned: trackedCount,
+        localSkipped: this.lastSummary?.localSkipped ?? 0,
+        remoteActive: trackedCount,
+        uploaded: 0,
+        downloaded: 0,
+        deletedLocal: 0,
+        deletedRemote: 0,
+        conflicts: 0,
+        noop: true
+      };
+    }
+
     const remoteMap: Record<string, RemoteFileEntry> = {};
     let remoteActive = 0;
     for (const f of remoteManifest.files) {
@@ -344,7 +376,7 @@ export class ObsidianSyncEngine {
       if (!f.deleted) remoteActive++;
     }
 
-    const { snapshots: localMap, bytesByPath, skippedCount } = await this.scanLocalFiles(settings, state);
+    const { snapshots: localMap, bytesByPath, skippedCount, cacheUpdated } = await this.scanLocalFiles(settings, state);
     const plan = planSync(state.baseManifest, localMap, remoteMap, settings.deviceId);
 
     const conflictUploads: LocalFileSnapshot[] = [];
@@ -496,17 +528,13 @@ export class ObsidianSyncEngine {
       };
     }
 
+    let prunedCache = false;
     for (const cachedPath of Object.keys(state.hashCache)) {
       if (!nextBase[cachedPath]) {
         delete state.hashCache[cachedPath];
+        prunedCache = true;
       }
     }
-
-    state.vaultUid = remoteManifest.vault_uid ?? state.vaultUid ?? "";
-    state.baseRev = finalRev;
-    state.baseManifest = nextBase;
-    state.lastSyncAt = new Date().toISOString();
-    await this.persist();
 
     const noop =
       allUploads.length === 0 &&
@@ -514,6 +542,25 @@ export class ObsidianSyncEngine {
       plan.deleteLocal.length === 0 &&
       plan.deleteRemote.length === 0 &&
       plan.conflicts.length === 0;
+
+    const nextVaultUid = remoteManifest.vault_uid ?? state.vaultUid ?? "";
+    const stateChanged =
+      !noop ||
+      plan.converged.length > 0 ||
+      cacheUpdated ||
+      prunedCache ||
+      state.baseRev !== finalRev ||
+      (state.vaultUid ?? "") !== nextVaultUid;
+
+    if (stateChanged) {
+      state.vaultUid = nextVaultUid;
+      state.baseRev = finalRev;
+      state.baseManifest = nextBase;
+      state.lastSyncAt = new Date().toISOString();
+      await this.persist();
+    }
+
+    this.localDirty = false;
 
     return {
       rev: finalRev,

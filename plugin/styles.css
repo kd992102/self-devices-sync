@@ -58,6 +58,24 @@
   color: var(--text-on-accent);
 }
 
+.self-sync-badge.is-subtle {
+  background: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
+.self-sync-warning-box {
+  border: 1px solid var(--text-warning);
+  background: var(--background-secondary);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.self-sync-warning-box p {
+  margin: 4px 0 0;
+  font-size: 0.9em;
+}
+
 .self-sync-history-list {
   display: flex;
   flex-direction: column;

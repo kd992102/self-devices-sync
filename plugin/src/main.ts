@@ -110,8 +110,9 @@ export default class SelfHostedSyncPlugin extends Plugin {
     }
 
     const onVaultChange = (file: TAbstractFile) => {
-      if (!this.data.settings.autoSyncOnEdit) return;
       if (this.engine.shouldIgnoreVaultEvent(file.path)) return;
+      this.engine.markLocalDirty();
+      if (!this.data.settings.autoSyncOnEdit) return;
       this.scheduleDebouncedSync();
     };
 
@@ -294,7 +295,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
 
     this.setStatus("Sync: syncing...");
     try {
-      const summary = await this.engine.syncNow();
+      const summary = await this.engine.syncNow(manual);
       this.setStatus(`Sync (${this.data.settings.vaultId}): rev ${summary.rev}`);
       if (summary.conflicts > 0) {
         new Notice(

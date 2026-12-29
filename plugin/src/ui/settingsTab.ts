@@ -129,8 +129,14 @@ export class SelfSyncSettingTab extends PluginSettingTab {
       }
 
       const listEl = containerEl.createDiv({ cls: "self-sync-vault-list" });
-      for (const v of this.remoteVaults) {
+      const orderedVaults = [...this.remoteVaults].sort((a, b) => {
+        const score = (v: VaultSummary) =>
+          s.vaultId === v.vault_id ? 0 : v.vault_id === localVaultName ? 1 : 2;
+        return score(a) - score(b);
+      });
+      for (const v of orderedVaults) {
         const isCurrent = s.vaultId === v.vault_id;
+        const isNameMatch = v.vault_id === localVaultName;
         const row = listEl.createDiv({
           cls: `self-sync-vault-card${isCurrent ? " is-active" : ""}`
         });
@@ -140,6 +146,8 @@ export class SelfSyncSettingTab extends PluginSettingTab {
         titleRow.createEl("strong", { text: v.vault_id });
         if (isCurrent) {
           titleRow.createSpan({ cls: "self-sync-badge", text: "Connected" });
+        } else if (isNameMatch) {
+          titleRow.createSpan({ cls: "self-sync-badge is-subtle", text: "Name Match" });
         }
         info.createDiv({
           cls: "self-sync-history-meta",
@@ -159,12 +167,14 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           const connectBtn = actions.createEl("button", { text: "Connect & Sync", cls: "mod-cta" });
           connectBtn.addEventListener("click", async () => {
             const localCount = this.app.vault.getFiles().length;
-            if (localCount > 0 && v.file_count > 0) {
+            const nameMismatch = !isNameMatch;
+            if (nameMismatch || (localCount > 0 && v.file_count > 0)) {
               new ConfirmMergeModal(this.app, {
                 localVaultName,
                 localFileCount: localCount,
                 remoteVaultId: v.vault_id,
                 remoteFileCount: v.file_count,
+                nameMismatch,
                 onConfirm: async () => {
                   await this.connectAndSyncVault(v.vault_id);
                 }
@@ -445,6 +455,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(s.syncNonTextFiles).onChange(async (val) => {
           s.syncNonTextFiles = val;
+          this.plugin.engine.markLocalDirty();
           await this.plugin.savePluginData();
           this.display();
         })
@@ -459,6 +470,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
             const parsed = Number(val);
             if (!Number.isNaN(parsed) && parsed > 0) {
               s.maxNonTextMB = parsed;
+              this.plugin.engine.markLocalDirty();
               await this.plugin.savePluginData();
             }
           })
@@ -471,6 +483,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(s.syncObsidianConfig).onChange(async (val) => {
           s.syncObsidianConfig = val;
+          this.plugin.engine.markLocalDirty();
           await this.plugin.savePluginData();
         })
       );
@@ -487,6 +500,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
               .split(/\r?\n/)
               .map((line) => line.trim())
               .filter(Boolean);
+            this.plugin.engine.markLocalDirty();
             await this.plugin.savePluginData();
           });
         area.inputEl.rows = 3;
