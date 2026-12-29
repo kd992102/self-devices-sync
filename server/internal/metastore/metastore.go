@@ -843,6 +843,55 @@ func (s *Store) AllReferencedHashes(ctx context.Context) (map[string]struct{}, e
 	return out, rows.Err()
 }
 
+// VaultStorageMeta returns per-vault current (active files) raw size sum and distinct blob hashes referenced in history.
+func (s *Store) VaultStorageMeta(ctx context.Context) (currentBytes map[string]int64, vaultHashes map[string][]string, err error) {
+	currentBytes = make(map[string]int64)
+	vaultHashes = make(map[string][]string)
+
+	rows1, err := s.db.QueryContext(ctx, `
+		SELECT vault_id, COALESCE(SUM(size), 0)
+		FROM current_files
+		WHERE deleted = 0
+		GROUP BY vault_id
+	`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sum current_files by vault: %w", err)
+	}
+	defer rows1.Close()
+	for rows1.Next() {
+		var vid string
+		var sum int64
+		if err := rows1.Scan(&vid, &sum); err != nil {
+			return nil, nil, err
+		}
+		currentBytes[vid] = sum
+	}
+	if err := rows1.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	rows2, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT vault_id, hash
+		FROM revision_changes
+		WHERE hash != ''
+	`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query vault hashes: %w", err)
+	}
+	defer rows2.Close()
+	for rows2.Next() {
+		var vid, h string
+		if err := rows2.Scan(&vid, &h); err != nil {
+			return nil, nil, err
+		}
+		vaultHashes[vid] = append(vaultHashes[vid], h)
+	}
+	if err := rows2.Err(); err != nil {
+		return nil, nil, err
+	}
+	return currentBytes, vaultHashes, nil
+}
+
 func (s *Store) CreateDevice(ctx context.Context, id, name, platform, tokenHash string) (*Device, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	if name == "" {

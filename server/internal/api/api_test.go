@@ -36,7 +36,7 @@ func newTestServer(t *testing.T, token string) (*Server, http.Handler) {
 	_ = os.WriteFile(filepath.Join(pluginDist, "manifest.json"), []byte(`{"id":"self-devices-sync"}`), 0o640)
 
 	svc := syncsvc.New(bs, ms, nil)
-	srv := New("test", token, false, pluginDist, 30*24*time.Hour, svc)
+	srv := New("test", token, false, root, pluginDist, 30*24*time.Hour, svc)
 	return srv, srv.Handler()
 }
 
@@ -106,6 +106,23 @@ func TestAPIEndToEndAndGC(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 conflict, got %d", rec.Code)
+	}
+
+	// 4b. Storage stats API reports service and per-vault disk usage
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/storage", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("storage stats got %d: %s", rec.Code, rec.Body.String())
+	}
+	var storageStats syncsvc.StorageStats
+	if err := json.Unmarshal(rec.Body.Bytes(), &storageStats); err != nil {
+		t.Fatalf("decode storage stats: %v", err)
+	}
+	mvStats, ok := storageStats.Vaults["MyVault"]
+	if !ok || mvStats.CurrentBytes != int64(len(payload)) || mvStats.BlobsDiskBytes <= 0 || storageStats.Service.TotalBytes <= 0 {
+		t.Fatalf("unexpected storage stats: %+v", storageStats)
 	}
 
 	// 5. Disconnect vault -> sync returns 410 Gone, sync state cleared so GC reclaims orphan blob

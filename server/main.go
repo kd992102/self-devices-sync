@@ -20,7 +20,7 @@ import (
 	"obsidian-sync-server/internal/syncsvc"
 )
 
-const serverVersion = "0.3.1"
+const serverVersion = "0.3.2"
 
 type Config struct {
 	ListenAddr                string
@@ -123,7 +123,7 @@ func main() {
 	retention := time.Duration(cfg.DisconnectedRetentionDays) * 24 * time.Hour
 	revokedRetention := time.Duration(cfg.RevokedDeviceRetentionDays) * 24 * time.Hour
 	svc := syncsvc.New(blobs, meta, hook)
-	httpSrv := api.New(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.PluginDistDir, retention, svc)
+	httpSrv := api.New(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.DataDir, cfg.PluginDistDir, retention, svc)
 
 	// Background scheduler: purges expired disconnected vaults (30d) & revoked device records (3d)
 	bgCtx, bgCancel := context.WithCancel(context.Background())

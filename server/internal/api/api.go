@@ -26,6 +26,7 @@ type Server struct {
 	version          string
 	authToken        string
 	gitMirrorEnabled bool
+	dataDir          string
 	pluginDistDir    string
 	retention        time.Duration
 	revokedRetention time.Duration
@@ -35,7 +36,7 @@ type Server struct {
 	pairLimiter      *authFailureLimiter
 }
 
-func New(version, authToken string, gitMirrorEnabled bool, pluginDistDir string, retention time.Duration, svc *syncsvc.Service) *Server {
+func New(version, authToken string, gitMirrorEnabled bool, dataDir, pluginDistDir string, retention time.Duration, svc *syncsvc.Service) *Server {
 	if retention <= 0 {
 		retention = 30 * 24 * time.Hour
 	}
@@ -43,6 +44,7 @@ func New(version, authToken string, gitMirrorEnabled bool, pluginDistDir string,
 		version:          version,
 		authToken:        authToken,
 		gitMirrorEnabled: gitMirrorEnabled,
+		dataDir:          dataDir,
 		pluginDistDir:    pluginDistDir,
 		retention:        retention,
 		revokedRetention: 3 * 24 * time.Hour,
@@ -81,6 +83,7 @@ func (s *Server) Handler() http.Handler {
 	adminMux.HandleFunc("GET /api/admin/vaults", s.handleAdminListVaults)
 	adminMux.HandleFunc("POST /api/admin/vaults/{vault}/disconnect", s.handleDisconnectVault)
 	adminMux.HandleFunc("DELETE /api/admin/vaults/{vault}/purge", s.handlePurgeVault)
+	adminMux.HandleFunc("GET /api/admin/storage", s.handleAdminStorage)
 	adminMux.HandleFunc("POST /api/admin/gc", s.handleAdminGC)
 
 	mux.Handle("/api/admin/", s.adminAuthMiddleware(adminMux))
@@ -369,6 +372,15 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "id": id})
+}
+
+func (s *Server) handleAdminStorage(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.svc.GetStorageStats(r.Context(), s.dataDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
