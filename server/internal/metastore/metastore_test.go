@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMetaStoreCommitSnapshotsAndConflict(t *testing.T) {
@@ -16,13 +17,23 @@ func TestMetaStoreCommitSnapshotsAndConflict(t *testing.T) {
 	}
 	defer store.Close()
 
+	// Unregistered vault manifest returns ErrNotFound
+	if _, err := store.GetManifest(ctx, "default"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unregistered vault, got %v", err)
+	}
+
+	// Explicitly register vault
+	if _, _, err := store.RegisterVault(ctx, "default", "uid-1"); err != nil {
+		t.Fatalf("RegisterVault failed: %v", err)
+	}
+
 	// Empty vault manifest
 	m0, err := store.GetManifest(ctx, "default")
 	if err != nil {
 		t.Fatalf("GetManifest failed: %v", err)
 	}
-	if m0.Rev != 0 || len(m0.Files) != 0 {
-		t.Fatalf("expected empty rev 0, got rev=%d files=%d", m0.Rev, len(m0.Files))
+	if m0.Rev != 0 || len(m0.Files) != 0 || m0.VaultUID != "uid-1" {
+		t.Fatalf("expected empty rev 0 uid-1, got rev=%d files=%d uid=%q", m0.Rev, len(m0.Files), m0.VaultUID)
 	}
 
 	// Rev 1: add two files
@@ -113,5 +124,52 @@ func TestMetaStoreCommitSnapshotsAndConflict(t *testing.T) {
 	}
 	if len(hist) != 2 || hist[0].Rev != 2 || hist[1].Rev != 1 {
 		t.Fatalf("unexpected history: %+v", hist)
+	}
+
+	// Disconnect vault: sync state cleared, returns ErrVaultDisconnected, 30-day purge window set
+	disc, err := store.DisconnectVault(ctx, "default", 30*24*time.Hour)
+	if err != nil || disc.Status != "disconnected" || disc.PurgeAfter == "" {
+		t.Fatalf("DisconnectVault failed: disc=%+v err=%v", disc, err)
+	}
+	if _, err := store.GetManifest(ctx, "default"); !errors.Is(err, ErrVaultDisconnected) {
+		t.Fatalf("expected ErrVaultDisconnected after disconnect, got %v", err)
+	}
+	activeOnly, err := store.ListVaults(ctx, false)
+	if err != nil || len(activeOnly) != 0 {
+		t.Fatalf("disconnected vault should not appear in active list: %+v", activeOnly)
+	}
+	allVaults, err := store.ListVaults(ctx, true)
+	if err != nil || len(allVaults) != 1 || allVaults[0].Status != "disconnected" {
+		t.Fatalf("expected disconnected vault in admin list: %+v", allVaults)
+	}
+
+	// Reactivate within 30 days should resume cleanly with a fresh vault_uid
+	reReg, resumed, err := store.RegisterVault(ctx, "default", "uid-2")
+	if err != nil || !resumed || reReg.VaultUID != "uid-2" {
+		t.Fatalf("expected resumed vault with uid-2: summary=%+v resumed=%v err=%v", reReg, resumed, err)
+	}
+
+	// Revoked device auto-purge after 3 days
+	if _, err := store.CreateDevice(ctx, "dev-active", "Laptop", "win", "hash-a"); err != nil {
+		t.Fatalf("CreateDevice active: %v", err)
+	}
+	if _, err := store.CreateDevice(ctx, "dev-old", "Old Phone", "ios", "hash-b"); err != nil {
+		t.Fatalf("CreateDevice old: %v", err)
+	}
+	if err := store.RevokeDevice(ctx, "dev-old"); err != nil {
+		t.Fatalf("RevokeDevice: %v", err)
+	}
+
+	// Within 3 days -> not purged yet
+	if n, err := store.PurgeExpiredRevokedDevices(ctx, time.Now().Add(-3*24*time.Hour)); err != nil || n != 0 {
+		t.Fatalf("should not purge freshly revoked device: n=%d err=%v", n, err)
+	}
+	// After 3 days -> purged cleanly, active device kept
+	if n, err := store.PurgeExpiredRevokedDevices(ctx, time.Now().Add(4*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("expected 1 purged revoked device: n=%d err=%v", n, err)
+	}
+	devs, err := store.ListDevices(ctx)
+	if err != nil || len(devs) != 1 || devs[0].ID != "dev-active" {
+		t.Fatalf("expected only dev-active remaining, got %+v err=%v", devs, err)
 	}
 }

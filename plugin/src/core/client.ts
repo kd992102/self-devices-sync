@@ -5,6 +5,7 @@ import {
   FileHistoryResponse,
   GCReport,
   PingResponse,
+  RegisterVaultResponse,
   RemoteManifest,
   VaultListResponse,
   VaultSummary
@@ -34,6 +35,16 @@ export class RevisionConflictError extends Error {
   ) {
     super(`Revision conflict: base_rev=${baseRev}, latest_rev=${latestRev}`);
     this.name = "RevisionConflictError";
+  }
+}
+
+export class VaultDisconnectedError extends Error {
+  constructor(
+    public readonly vaultId: string,
+    public readonly reason: string
+  ) {
+    super(`Vault "${vaultId}" is disconnected on server (${reason})`);
+    this.name = "VaultDisconnectedError";
   }
 }
 
@@ -85,14 +96,28 @@ export class SyncApiClient {
     return data.vaults ?? [];
   }
 
-  async deleteVault(vaultId: string): Promise<void> {
+  async registerVault(vaultId: string): Promise<RegisterVaultResponse> {
+    const res = await this.transport({
+      url: `${this.baseUrl}/api/vaults`,
+      method: "POST",
+      headers: this.authHeaders(),
+      contentType: "application/json",
+      body: JSON.stringify({ vault_id: vaultId })
+    });
+    if (res.status !== 200) {
+      throw new Error(`Register vault failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return res.json as RegisterVaultResponse;
+  }
+
+  async disconnectVault(vaultId: string): Promise<void> {
     const res = await this.transport({
       url: `${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}`,
       method: "DELETE",
       headers: this.authHeaders()
     });
     if (res.status !== 200) {
-      throw new Error(`Delete vault failed (HTTP ${res.status}): ${res.text}`);
+      throw new Error(`Disconnect vault failed (HTTP ${res.status}): ${res.text}`);
     }
   }
 
@@ -114,6 +139,9 @@ export class SyncApiClient {
       method: "GET",
       headers: this.authHeaders()
     });
+    if (res.status === 410 || res.status === 404) {
+      throw new VaultDisconnectedError(this.vaultId, res.status === 410 ? "disconnected" : "not_found");
+    }
     if (res.status !== 200) {
       throw new Error(`Get manifest failed (HTTP ${res.status}): ${res.text}`);
     }
@@ -171,6 +199,9 @@ export class SyncApiClient {
       contentType: "application/json",
       body: JSON.stringify(req)
     });
+    if (res.status === 410 || res.status === 404) {
+      throw new VaultDisconnectedError(this.vaultId, res.status === 410 ? "disconnected" : "not_found");
+    }
     if (res.status === 409) {
       const body = (res.json ?? {}) as { latest_rev?: number; base_rev?: number };
       throw new RevisionConflictError(body.latest_rev ?? 0, body.base_rev ?? req.base_rev);

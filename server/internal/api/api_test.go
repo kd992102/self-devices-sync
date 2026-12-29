@@ -36,7 +36,7 @@ func newTestServer(t *testing.T, token string) (*Server, http.Handler) {
 	_ = os.WriteFile(filepath.Join(pluginDist, "manifest.json"), []byte(`{"id":"self-devices-sync"}`), 0o640)
 
 	svc := syncsvc.New(bs, ms, nil)
-	srv := New("test", token, false, pluginDist, svc)
+	srv := New("test", token, false, pluginDist, 30*24*time.Hour, svc)
 	return srv, srv.Handler()
 }
 
@@ -63,11 +63,19 @@ func TestAPIEndToEndAndGC(t *testing.T) {
 		t.Fatalf("unauth ping got %d", rec.Code)
 	}
 
-	// 3. Upload blob + commit vault
+	// 3. Register vault explicitly, upload blob, and commit
+	req := httptest.NewRequest(http.MethodPost, "/api/vaults", strings.NewReader(`{"vault_id":"MyVault"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register vault got %d: %s", rec.Code, rec.Body.String())
+	}
+
 	payload := []byte("# Open Source Sync\nHello!\n")
 	hash := sha256Of(payload)
 
-	req := httptest.NewRequest(http.MethodPut, "/api/vaults/MyVault/blobs/"+hash, bytes.NewReader(payload))
+	req = httptest.NewRequest(http.MethodPut, "/api/vaults/MyVault/blobs/"+hash, bytes.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -100,13 +108,29 @@ func TestAPIEndToEndAndGC(t *testing.T) {
 		t.Fatalf("expected 409 conflict, got %d", rec.Code)
 	}
 
-	// 5. Delete vault then run GC to reclaim orphan blob
-	req = httptest.NewRequest(http.MethodDelete, "/api/vaults/MyVault", nil)
+	// 5. Disconnect vault -> sync returns 410 Gone, sync state cleared so GC reclaims orphan blob
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/vaults/MyVault/disconnect", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("delete vault got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("disconnect vault got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/vaults/MyVault/manifest", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for disconnected vault manifest, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/vaults/MyVault/commit", bytes.NewReader(commitBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone for disconnected vault commit, got %d", rec.Code)
 	}
 
 	// Dry run GC reports 1 orphan without deleting
@@ -134,6 +158,23 @@ func TestAPIEndToEndAndGC(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &report)
 	if report.DryRun || report.Deleted != 1 || report.FreedBytes <= 0 {
 		t.Fatalf("unexpected real gc report: %+v", report)
+	}
+
+	// Purge disconnected archive removes vault completely -> 404 Not Found
+	req = httptest.NewRequest(http.MethodDelete, "/api/admin/vaults/MyVault/purge", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("purge vault got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/vaults/MyVault/manifest", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after purge, got %d", rec.Code)
 	}
 
 	// Blob should now return 404

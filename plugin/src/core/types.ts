@@ -13,6 +13,7 @@ export interface RemoteFileEntry {
 
 export interface RemoteManifest {
   vault: string;
+  vault_uid?: string;
   rev: number;
   updated_at: string;
   files: RemoteFileEntry[];
@@ -52,10 +53,17 @@ export interface PingResponse {
 
 export interface VaultSummary {
   vault_id: string;
+  vault_uid?: string;
+  status?: "active" | "disconnected";
   latest_rev: number;
   file_count: number;
   last_device_id: string;
   updated_at: string;
+}
+
+export interface RegisterVaultResponse {
+  vault: VaultSummary;
+  resumed_git_archive: boolean;
 }
 
 export interface VaultListResponse {
@@ -150,6 +158,7 @@ export interface HashCacheEntry {
 }
 
 export interface SyncState {
+  vaultUid?: string;
   baseRev: number;
   baseManifest: Record<string, BaseFileRecord>;
   hashCache: Record<string, HashCacheEntry>;

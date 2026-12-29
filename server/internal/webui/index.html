@@ -241,6 +241,7 @@
     }
     .pill.active { background: var(--ok-bg); color: var(--ok); }
     .pill.revoked { background: var(--danger-bg); color: var(--danger); }
+    .pill.archived { background: var(--surface-subtle); color: var(--text-secondary); border: 1px solid var(--border-strong); }
     .empty-state {
       padding: 28px 20px;
       text-align: center;
@@ -341,7 +342,7 @@
         <div class="panel-header">
           <div>
             <h2 class="panel-title">Registered Devices</h2>
-            <p class="panel-desc">Each paired device holds an independent token that can be revoked without affecting other devices.</p>
+            <p class="panel-desc">Each paired device holds an independent token that can be revoked individually. Revoked device records are automatically cleared after 3 days.</p>
           </div>
           <span class="muted mono" id="deviceCountMeta"></span>
         </div>
@@ -352,12 +353,23 @@
       <section class="panel">
         <div class="panel-header">
           <div>
-            <h2 class="panel-title">Remote Vaults</h2>
-            <p class="panel-desc">Authoritative list of vaults stored on this server.</p>
+            <h2 class="panel-title">Active Remote Vaults</h2>
+            <p class="panel-desc">Disconnecting a vault stops sync on all devices (keeping local device files intact) and retains its Git history for 30 days before automatic purge.</p>
           </div>
           <button class="sm" id="gcBtn">Run Blob GC</button>
         </div>
         <div class="table-wrap" id="vaultTableWrap"></div>
+      </section>
+
+      <!-- 4. Disconnected Vaults (30-Day Git Archive) -->
+      <section class="panel hidden" id="archivedVaultsPanel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Disconnected Vaults (Git Archive Retention)</h2>
+            <p class="panel-desc">Sync is disabled. Re-registering the same vault name before expiration resumes its Git history; otherwise the Git archive is purged automatically.</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="archivedVaultTableWrap"></div>
       </section>
     </div>
   </main>
@@ -415,7 +427,7 @@
         const [ping, devRes, vaultRes] = await Promise.all([
           apiFetch("/api/ping"),
           apiFetch("/api/admin/devices"),
-          apiFetch("/api/vaults")
+          apiFetch("/api/admin/vaults")
         ]);
         $("serverMeta").textContent =
           `v${ping.version} | git-mirror:${ping.git_mirror_enabled ? "on" : "off"} | ${window.location.host}`;
@@ -496,56 +508,122 @@
       wrap.appendChild(table);
     }
 
-    function renderVaults(vaults) {
+    function daysUntil(iso) {
+      if (!iso) return "-";
+      const ms = Date.parse(iso) - Date.now();
+      if (ms <= 0) return "due for purge";
+      const days = Math.ceil(ms / (24 * 60 * 60 * 1000));
+      return `${days}d remaining`;
+    }
+
+    function renderVaults(allVaults) {
+      const activeVaults = allVaults.filter((v) => v.status !== "disconnected");
+      const archivedVaults = allVaults.filter((v) => v.status === "disconnected");
+
       const wrap = $("vaultTableWrap");
-      if (vaults.length === 0) {
-        wrap.innerHTML = `<div class="empty-state">No vaults registered on this server yet.</div>`;
+      if (activeVaults.length === 0) {
+        wrap.innerHTML = `<div class="empty-state">No active vaults registered on this server.</div>`;
+      } else {
+        const table = document.createElement("table");
+        table.innerHTML = `
+          <thead>
+            <tr>
+              <th>Vault ID</th>
+              <th>Files</th>
+              <th>Revision</th>
+              <th>Last Device</th>
+              <th>Updated</th>
+              <th class="td-right">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        `;
+        const tbody = table.querySelector("tbody");
+        for (const v of activeVaults) {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td><strong>${escapeHtml(v.vault_id)}</strong></td>
+            <td class="mono">${v.file_count}</td>
+            <td class="mono">rev ${v.latest_rev}</td>
+            <td class="mono muted">${escapeHtml(v.last_device_id || "-")}</td>
+            <td class="muted">${escapeHtml(formatTime(v.updated_at))}</td>
+            <td class="td-right"></td>
+          `;
+          const discBtn = document.createElement("button");
+          discBtn.className = "danger";
+          discBtn.textContent = "Disconnect Sync";
+          discBtn.onclick = async () => {
+            if (!confirm(
+              `Disconnect sync for "${v.vault_id}"?\n\n` +
+              `- All connected devices will stop syncing this vault automatically.\n` +
+              `- Local notes on your devices will NOT be deleted.\n` +
+              `- Server Git history will be kept for 30 days (re-sync within 30 days to resume, or auto-purged after 30 days).`
+            )) return;
+            try {
+              await apiFetch("/api/admin/vaults/" + encodeURIComponent(v.vault_id) + "/disconnect", { method: "POST" });
+              showToast(`Disconnected sync for "${v.vault_id}" (Git archive retained for 30 days)`);
+              await loadDashboard();
+            } catch (e) {
+              showToast("Disconnect failed: " + e.message);
+            }
+          };
+          tr.lastElementChild.appendChild(discBtn);
+          tbody.appendChild(tr);
+        }
+        wrap.innerHTML = "";
+        wrap.appendChild(table);
+      }
+
+      const archPanel = $("archivedVaultsPanel");
+      const archWrap = $("archivedVaultTableWrap");
+      if (archivedVaults.length === 0) {
+        archPanel.classList.add("hidden");
+        archWrap.innerHTML = "";
         return;
       }
 
-      const table = document.createElement("table");
-      table.innerHTML = `
+      archPanel.classList.remove("hidden");
+      const archTable = document.createElement("table");
+      archTable.innerHTML = `
         <thead>
           <tr>
             <th>Vault ID</th>
-            <th>Files</th>
-            <th>Revision</th>
-            <th>Last Device</th>
-            <th>Updated</th>
+            <th>Status</th>
+            <th>Disconnected</th>
+            <th>Auto-Purge</th>
             <th class="td-right">Action</th>
           </tr>
         </thead>
         <tbody></tbody>
       `;
-      const tbody = table.querySelector("tbody");
-      for (const v of vaults) {
+      const archBody = archTable.querySelector("tbody");
+      for (const v of archivedVaults) {
         const tr = document.createElement("tr");
         tr.innerHTML = `
           <td><strong>${escapeHtml(v.vault_id)}</strong></td>
-          <td class="mono">${v.file_count}</td>
-          <td class="mono">rev ${v.latest_rev}</td>
-          <td class="mono muted">${escapeHtml(v.last_device_id || "-")}</td>
-          <td class="muted">${escapeHtml(formatTime(v.updated_at))}</td>
+          <td><span class="pill archived">Disconnected</span></td>
+          <td class="muted">${escapeHtml(formatTime(v.disconnected_at))}</td>
+          <td class="mono muted">${escapeHtml(daysUntil(v.purge_after))}</td>
           <td class="td-right"></td>
         `;
-        const delBtn = document.createElement("button");
-        delBtn.className = "danger";
-        delBtn.textContent = "Delete";
-        delBtn.onclick = async () => {
-          if (!confirm(`Delete remote vault "${v.vault_id}" and its server Git mirror? Local copies on devices are untouched.`)) return;
+        const purgeBtn = document.createElement("button");
+        purgeBtn.className = "danger";
+        purgeBtn.textContent = "Purge Archive Now";
+        purgeBtn.onclick = async () => {
+          if (!confirm(`Permanently delete the retained Git archive for "${v.vault_id}" immediately? Local device files are untouched.`)) return;
           try {
-            await apiFetch("/api/vaults/" + encodeURIComponent(v.vault_id), { method: "DELETE" });
-            showToast(`Deleted remote vault: ${v.vault_id}`);
+            await apiFetch("/api/admin/vaults/" + encodeURIComponent(v.vault_id) + "/purge", { method: "DELETE" });
+            showToast(`Purged archive for "${v.vault_id}"`);
             await loadDashboard();
           } catch (e) {
-            showToast("Delete failed: " + e.message);
+            showToast("Purge failed: " + e.message);
           }
         };
-        tr.lastElementChild.appendChild(delBtn);
-        tbody.appendChild(tr);
+        tr.lastElementChild.appendChild(purgeBtn);
+        archBody.appendChild(tr);
       }
-      wrap.innerHTML = "";
-      wrap.appendChild(table);
+      archWrap.innerHTML = "";
+      archWrap.appendChild(archTable);
     }
 
     function startCountdown(expiresAtIso, ttlSeconds) {

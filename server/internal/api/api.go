@@ -27,18 +27,25 @@ type Server struct {
 	authToken        string
 	gitMirrorEnabled bool
 	pluginDistDir    string
+	retention        time.Duration
+	revokedRetention time.Duration
 	svc              *syncsvc.Service
 	pairing          *pairing.Manager
 	authLimiter      *authFailureLimiter
 	pairLimiter      *authFailureLimiter
 }
 
-func New(version, authToken string, gitMirrorEnabled bool, pluginDistDir string, svc *syncsvc.Service) *Server {
+func New(version, authToken string, gitMirrorEnabled bool, pluginDistDir string, retention time.Duration, svc *syncsvc.Service) *Server {
+	if retention <= 0 {
+		retention = 30 * 24 * time.Hour
+	}
 	return &Server{
 		version:          version,
 		authToken:        authToken,
 		gitMirrorEnabled: gitMirrorEnabled,
 		pluginDistDir:    pluginDistDir,
+		retention:        retention,
+		revokedRetention: 3 * 24 * time.Hour,
 		svc:              svc,
 		pairing:          pairing.NewManager(),
 		authLimiter:      newAuthFailureLimiter(20, 5*time.Minute),
@@ -55,7 +62,8 @@ func (s *Server) Handler() http.Handler {
 	deviceMux := http.NewServeMux()
 	deviceMux.HandleFunc("GET /api/ping", s.handlePing)
 	deviceMux.HandleFunc("GET /api/vaults", s.handleListVaults)
-	deviceMux.HandleFunc("DELETE /api/vaults/{vault}", s.handleDeleteVault)
+	deviceMux.HandleFunc("POST /api/vaults", s.handleRegisterVault)
+	deviceMux.HandleFunc("DELETE /api/vaults/{vault}", s.handleDisconnectVault)
 	deviceMux.HandleFunc("GET /api/vaults/{vault}/manifest", s.handleGetManifest)
 	deviceMux.HandleFunc("POST /api/vaults/{vault}/blobs/missing", s.handleMissingBlobs)
 	deviceMux.HandleFunc("PUT /api/vaults/{vault}/blobs/{hash}", s.handlePutBlob)
@@ -70,6 +78,9 @@ func (s *Server) Handler() http.Handler {
 	adminMux.HandleFunc("POST /api/admin/pairing-codes", s.handleCreatePairingCode)
 	adminMux.HandleFunc("GET /api/admin/devices", s.handleListDevices)
 	adminMux.HandleFunc("DELETE /api/admin/devices/{id}", s.handleRevokeDevice)
+	adminMux.HandleFunc("GET /api/admin/vaults", s.handleAdminListVaults)
+	adminMux.HandleFunc("POST /api/admin/vaults/{vault}/disconnect", s.handleDisconnectVault)
+	adminMux.HandleFunc("DELETE /api/admin/vaults/{vault}/purge", s.handlePurgeVault)
 	adminMux.HandleFunc("POST /api/admin/gc", s.handleAdminGC)
 
 	mux.Handle("/api/admin/", s.adminAuthMiddleware(adminMux))
@@ -362,16 +373,34 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 	dryRun := strings.EqualFold(r.URL.Query().Get("dry_run"), "true") || r.URL.Query().Get("dry_run") == "1"
+	purgedVaults := 0
+	var purgedDevices int64
+	if !dryRun {
+		if n, err := s.svc.PurgeExpiredDisconnectedVaults(r.Context(), time.Now()); err == nil {
+			purgedVaults = n
+		}
+		if n, err := s.svc.PurgeExpiredRevokedDevices(r.Context(), time.Now(), s.revokedRetention); err == nil {
+			purgedDevices = n
+		}
+	}
 	report, err := s.svc.GarbageCollectBlobs(r.Context(), dryRun)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, report)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dry_run":        report.DryRun,
+		"scanned":        report.Scanned,
+		"referenced":     report.Referenced,
+		"deleted":        report.Deleted,
+		"freed_bytes":    report.FreedBytes,
+		"purged_vaults":  purgedVaults,
+		"purged_devices": purgedDevices,
+	})
 }
 
 func (s *Server) handleListVaults(w http.ResponseWriter, r *http.Request) {
-	vaults, err := s.svc.ListVaults(r.Context())
+	vaults, err := s.svc.ListVaults(r.Context(), false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -381,22 +410,77 @@ func (s *Server) handleListVaults(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDeleteVault(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminListVaults(w http.ResponseWriter, r *http.Request) {
+	vaults, err := s.svc.ListVaults(r.Context(), true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"vaults":         vaults,
+		"retention_days": int(s.retention.Hours() / 24),
+	})
+}
+
+func (s *Server) handleRegisterVault(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VaultID string `json:"vault_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	summary, resumed, err := s.svc.RegisterVault(r.Context(), req.VaultID)
+	if err != nil {
+		if errors.Is(err, syncsvc.ErrInvalidVault) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"vault":               summary,
+		"resumed_git_archive": resumed,
+	})
+}
+
+func (s *Server) handleDisconnectVault(w http.ResponseWriter, r *http.Request) {
 	vault := r.PathValue("vault")
-	if err := s.svc.DeleteVault(r.Context(), vault); err != nil {
+	summary, err := s.svc.DisconnectVault(r.Context(), vault, s.retention)
+	if err != nil {
 		switch {
 		case errors.Is(err, syncsvc.ErrInvalidVault):
 			writeError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, metastore.ErrNotFound):
-			writeError(w, http.StatusNotFound, "vault not found")
+			writeError(w, http.StatusNotFound, "vault_not_found")
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deleted": true,
-		"vault":   vault,
+		"disconnected": true,
+		"vault":        summary,
+	})
+}
+
+func (s *Server) handlePurgeVault(w http.ResponseWriter, r *http.Request) {
+	vault := r.PathValue("vault")
+	if err := s.svc.PurgeVault(r.Context(), vault); err != nil {
+		switch {
+		case errors.Is(err, syncsvc.ErrInvalidVault):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, metastore.ErrNotFound):
+			writeError(w, http.StatusNotFound, "vault_not_found")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"purged": true,
+		"vault":  vault,
 	})
 }
 
@@ -404,11 +488,16 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 	vault := r.PathValue("vault")
 	m, err := s.svc.GetManifest(r.Context(), vault)
 	if err != nil {
-		if errors.Is(err, syncsvc.ErrInvalidVault) {
+		switch {
+		case errors.Is(err, syncsvc.ErrInvalidVault):
 			writeError(w, http.StatusBadRequest, err.Error())
-			return
+		case errors.Is(err, metastore.ErrVaultDisconnected):
+			writeError(w, http.StatusGone, "vault_disconnected")
+		case errors.Is(err, metastore.ErrNotFound):
+			writeError(w, http.StatusNotFound, "vault_not_found")
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
@@ -520,6 +609,10 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch {
+		case errors.Is(err, metastore.ErrVaultDisconnected):
+			writeError(w, http.StatusGone, "vault_disconnected")
+		case errors.Is(err, metastore.ErrNotFound):
+			writeError(w, http.StatusNotFound, "vault_not_found")
 		case errors.Is(err, syncsvc.ErrInvalidVault),
 			errors.Is(err, syncsvc.ErrInvalidPath),
 			errors.Is(err, syncsvc.ErrInvalidChange),

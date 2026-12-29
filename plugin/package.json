@@ -1,6 +1,6 @@
 {
   "name": "self-devices-sync",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Self-hosted cross-device differential sync and Git-mirrored backup plugin",
   "main": "main.js",
   "scripts": {

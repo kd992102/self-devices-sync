@@ -4,7 +4,8 @@ import {
   HttpResponse,
   RevisionConflictError,
   runWithConcurrency,
-  SyncApiClient
+  SyncApiClient,
+  VaultDisconnectedError
 } from "../core/client";
 import { createBlobCodec } from "../core/codec";
 import { evaluateSyncFilter, normalizePath } from "../core/filter";
@@ -290,6 +291,20 @@ export class ObsidianSyncEngine {
           if (err instanceof RevisionConflictError && attempt < 3) {
             continue;
           }
+          if (err instanceof VaultDisconnectedError) {
+            // Auto-disconnect locally without ever touching local files
+            const s = this.getSettings();
+            const st = this.getState();
+            s.vaultId = "";
+            st.vaultUid = "";
+            st.baseRev = 0;
+            st.baseManifest = {};
+            st.hashCache = {};
+            st.lastSyncAt = "";
+            await this.persist();
+            this.lastError = err.message;
+            throw err;
+          }
           this.lastError = err instanceof Error ? err.message : String(err);
           throw err;
         }
@@ -308,6 +323,15 @@ export class ObsidianSyncEngine {
     const filterOpts = this.buildFilterOptions(settings);
 
     const remoteManifest = await client.getManifest();
+    // Guard against stale local baseline colliding with a recreated same-name vault
+    if (state.vaultUid && remoteManifest.vault_uid && state.vaultUid !== remoteManifest.vault_uid) {
+      throw new VaultDisconnectedError(settings.vaultId, "vault_recreated");
+    }
+    // Belt-and-suspenders guard: never interpret an empty rev-0 server as deleting existing synced files
+    if (remoteManifest.rev === 0 && state.baseRev > 0) {
+      throw new VaultDisconnectedError(settings.vaultId, "server_reset");
+    }
+
     const remoteMap: Record<string, RemoteFileEntry> = {};
     let remoteActive = 0;
     for (const f of remoteManifest.files) {
@@ -478,6 +502,7 @@ export class ObsidianSyncEngine {
       }
     }
 
+    state.vaultUid = remoteManifest.vault_uid ?? state.vaultUid ?? "";
     state.baseRev = finalRev;
     state.baseManifest = nextBase;
     state.lastSyncAt = new Date().toISOString();

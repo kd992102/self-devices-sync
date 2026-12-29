@@ -103,6 +103,7 @@ Edit `.env`:
 
 ## Documentation & Roadmap
 
+- [Oracle Cloud Always Free Deployment Guide](docs/OCI_DEPLOY.md)
 - [Sync Protocol Specification](docs/SYNC_PROTOCOL.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
 - [Security Policy](SECURITY.md)

@@ -20,16 +20,18 @@ import (
 	"obsidian-sync-server/internal/syncsvc"
 )
 
-const serverVersion = "0.3.0"
+const serverVersion = "0.3.1"
 
 type Config struct {
-	ListenAddr       string
-	DataDir          string
-	AuthToken        string
-	MaxBlobBytes     int64
-	GitMirrorEnabled bool
-	GitMirrorRemote  string
-	PluginDistDir    string
+	ListenAddr                string
+	DataDir                   string
+	AuthToken                 string
+	MaxBlobBytes              int64
+	GitMirrorEnabled          bool
+	GitMirrorRemote           string
+	PluginDistDir             string
+	DisconnectedRetentionDays int
+	RevokedDeviceRetentionDays int
 }
 
 func loadConfig() Config {
@@ -56,15 +58,30 @@ func loadConfig() Config {
 	if pluginDistDir == "" {
 		pluginDistDir = "/app/plugin-dist"
 	}
+	retentionDays := 30
+	if raw := strings.TrimSpace(os.Getenv("DISCONNECTED_RETENTION_DAYS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
+			retentionDays = v
+		}
+	}
+
+	revokedDeviceDays := 3
+	if raw := strings.TrimSpace(os.Getenv("REVOKED_DEVICE_RETENTION_DAYS")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
+			revokedDeviceDays = v
+		}
+	}
 
 	return Config{
-		ListenAddr:       listenAddr,
-		DataDir:          dataDir,
-		AuthToken:        os.Getenv("SYNC_AUTH_TOKEN"),
-		MaxBlobBytes:     maxBlobBytes,
-		GitMirrorEnabled: gitMirrorEnabled,
-		GitMirrorRemote:  strings.TrimSpace(os.Getenv("GIT_MIRROR_REMOTE")),
-		PluginDistDir:    pluginDistDir,
+		ListenAddr:                 listenAddr,
+		DataDir:                    dataDir,
+		AuthToken:                  os.Getenv("SYNC_AUTH_TOKEN"),
+		MaxBlobBytes:               maxBlobBytes,
+		GitMirrorEnabled:           gitMirrorEnabled,
+		GitMirrorRemote:            strings.TrimSpace(os.Getenv("GIT_MIRROR_REMOTE")),
+		PluginDistDir:              pluginDistDir,
+		DisconnectedRetentionDays:  retentionDays,
+		RevokedDeviceRetentionDays: revokedDeviceDays,
 	}
 }
 
@@ -103,8 +120,40 @@ func main() {
 		}
 	}
 
+	retention := time.Duration(cfg.DisconnectedRetentionDays) * 24 * time.Hour
+	revokedRetention := time.Duration(cfg.RevokedDeviceRetentionDays) * 24 * time.Hour
 	svc := syncsvc.New(blobs, meta, hook)
-	httpSrv := api.New(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.PluginDistDir, svc)
+	httpSrv := api.New(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.PluginDistDir, retention, svc)
+
+	// Background scheduler: purges expired disconnected vaults (30d) & revoked device records (3d)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go func() {
+		runPurge := func() {
+			now := time.Now()
+			if n, err := svc.PurgeExpiredDisconnectedVaults(bgCtx, now); err != nil {
+				log.Printf("[retention] expired vault purge error: %v", err)
+			} else if n > 0 {
+				log.Printf("[retention] purged %d expired disconnected vault archive(s)", n)
+			}
+			if n, err := svc.PurgeExpiredRevokedDevices(bgCtx, now, revokedRetention); err != nil {
+				log.Printf("[retention] expired revoked device purge error: %v", err)
+			} else if n > 0 {
+				log.Printf("[retention] purged %d expired revoked device record(s)", n)
+			}
+		}
+		runPurge()
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				runPurge()
+			}
+		}
+	}()
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

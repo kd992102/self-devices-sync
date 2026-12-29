@@ -26,7 +26,8 @@ Write-Host "1. Testing /api/ping..."
 $ping = Invoke-RestMethod -Uri "$BaseUrl/api/ping" -Headers $headers
 Write-Host ("   OK: version={0} git_mirror={1}" -f $ping.version, $ping.git_mirror_enabled)
 
-Write-Host "2. Fetching initial manifest for vault '$Vault'..."
+Write-Host "2. Registering vault '$Vault' and fetching initial manifest..."
+Invoke-RestMethod -Method Post -Uri "$BaseUrl/api/vaults" -Headers $headers -ContentType "application/json" -Body (@{ vault_id = $Vault } | ConvertTo-Json) | Out-Null
 $m0 = Invoke-RestMethod -Uri "$BaseUrl/api/vaults/$Vault/manifest" -Headers $headers
 $baseRev = [int64]$m0.rev
 Write-Host "   Current rev: $baseRev"

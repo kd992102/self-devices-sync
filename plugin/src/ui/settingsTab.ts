@@ -177,7 +177,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
 
           const isConfirming = this.pendingDeleteVault === v.vault_id;
           const delBtn = actions.createEl("button", {
-            text: isConfirming ? "Confirm Delete" : "Delete",
+            text: isConfirming ? "Confirm Disconnect" : "Disconnect",
             cls: isConfirming ? "mod-warning" : ""
           });
           delBtn.addEventListener("click", async () => {
@@ -188,13 +188,13 @@ export class SelfSyncSettingTab extends PluginSettingTab {
             }
             try {
               delBtn.disabled = true;
-              await this.plugin.engine.buildClient().deleteVault(v.vault_id);
+              await this.plugin.engine.buildClient().disconnectVault(v.vault_id);
               this.pendingDeleteVault = null;
-              new Notice(`Removed remote vault "${v.vault_id}" from server.`);
+              new Notice(`Disconnected sync for "${v.vault_id}" (Git history retained 30 days on server).`);
               await this.fetchRemoteVaults(true);
               this.display();
             } catch (err) {
-              new Notice(`Delete failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
+              new Notice(`Disconnect failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
               this.pendingDeleteVault = null;
               this.display();
             }
@@ -206,10 +206,20 @@ export class SelfSyncSettingTab extends PluginSettingTab {
       if (!localExistsOnServer) {
         new Setting(containerEl)
           .setName(`Register local vault "${localVaultName}"`)
-          .setDesc("Create this vault on the server using its local folder name and perform an initial upload.")
+          .setDesc("Register this vault on the server using its local folder name (re-registering within 30 days of disconnect resumes its Git history).")
           .addButton((btn) =>
             btn.setButtonText(`Add "${localVaultName}" and Upload`).setCta().onClick(async () => {
-              await this.connectAndSyncVault(localVaultName);
+              try {
+                btn.disabled = true;
+                const reg = await this.plugin.engine.buildClient().registerVault(localVaultName);
+                if (reg.resumed_git_archive) {
+                  new Notice(`Resumed retained Git history for "${localVaultName}". Uploading current notes...`);
+                }
+                await this.connectAndSyncVault(localVaultName);
+              } catch (err) {
+                btn.disabled = false;
+                new Notice(`Register failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
+              }
             })
           );
       }

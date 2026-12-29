@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -46,21 +47,68 @@ func ValidateVaultID(vaultID string) bool {
 	return true
 }
 
-func (s *Service) ListVaults(ctx context.Context) ([]metastore.VaultSummary, error) {
-	return s.meta.ListVaults(ctx)
+func (s *Service) ListVaults(ctx context.Context, includeDisconnected bool) ([]metastore.VaultSummary, error) {
+	return s.meta.ListVaults(ctx, includeDisconnected)
 }
 
-func (s *Service) DeleteVault(ctx context.Context, vaultID string) error {
+func (s *Service) RegisterVault(ctx context.Context, vaultID string) (*metastore.VaultSummary, bool, error) {
+	if !ValidateVaultID(vaultID) {
+		return nil, false, ErrInvalidVault
+	}
+	uid, err := randomHex(16)
+	if err != nil {
+		return nil, false, fmt.Errorf("generate vault uid: %w", err)
+	}
+	return s.meta.RegisterVault(ctx, vaultID, uid)
+}
+
+// DisconnectVault stops sync for a vault across all devices while retaining its server-side
+// Git mirror archive for the configured retention period (default 30 days).
+func (s *Service) DisconnectVault(ctx context.Context, vaultID string, retention time.Duration) (*metastore.VaultSummary, error) {
+	if !ValidateVaultID(vaultID) {
+		return nil, ErrInvalidVault
+	}
+	if retention <= 0 {
+		retention = 30 * 24 * time.Hour
+	}
+	return s.meta.DisconnectVault(ctx, vaultID, retention)
+}
+
+// PurgeVault permanently deletes a vault's DB record AND its server-side Git mirror archive.
+func (s *Service) PurgeVault(ctx context.Context, vaultID string) error {
 	if !ValidateVaultID(vaultID) {
 		return ErrInvalidVault
 	}
-	if err := s.meta.DeleteVault(ctx, vaultID); err != nil {
+	if err := s.meta.PurgeVault(ctx, vaultID); err != nil {
 		return err
 	}
 	if s.hook != nil {
 		s.hook.OnDeleteVault(vaultID)
 	}
 	return nil
+}
+
+// PurgeExpiredDisconnectedVaults deletes Git archives & DB tombstones for disconnected vaults
+// past their retention deadline, then runs orphan blob GC if any were purged.
+func (s *Service) PurgeExpiredDisconnectedVaults(ctx context.Context, now time.Time) (int, error) {
+	expired, err := s.meta.FindExpiredDisconnectedVaults(ctx, now)
+	if err != nil {
+		return 0, err
+	}
+	purged := 0
+	for _, vaultID := range expired {
+		if err := s.PurgeVault(ctx, vaultID); err != nil {
+			if errors.Is(err, metastore.ErrNotFound) {
+				continue
+			}
+			return purged, err
+		}
+		purged++
+	}
+	if purged > 0 {
+		_, _ = s.GarbageCollectBlobs(ctx, false)
+	}
+	return purged, nil
 }
 
 type CommitEvent struct {
@@ -344,4 +392,12 @@ func (s *Service) RevokeDevice(ctx context.Context, id string) error {
 		return metastore.ErrNotFound
 	}
 	return s.meta.RevokeDevice(ctx, id)
+}
+
+// PurgeExpiredRevokedDevices deletes revoked device records older than retention (default 3 days).
+func (s *Service) PurgeExpiredRevokedDevices(ctx context.Context, now time.Time, retention time.Duration) (int64, error) {
+	if retention <= 0 {
+		retention = 3 * 24 * time.Hour
+	}
+	return s.meta.PurgeExpiredRevokedDevices(ctx, now.UTC().Add(-retention))
 }

@@ -1,5 +1,5 @@
 # Stage 1: Build cross-platform Obsidian Plugin bundle (main.js, manifest.json, styles.css)
-FROM node:22-alpine AS plugin-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS plugin-builder
 
 WORKDIR /plugin
 COPY plugin/package.json plugin/package-lock.json* ./
@@ -9,7 +9,7 @@ COPY plugin/ ./
 RUN npm run build
 
 # Stage 2: Build static Go server binary (supports linux/amd64 and linux/arm64)
-FROM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 
 WORKDIR /src
 COPY server/go.mod server/go.sum* ./

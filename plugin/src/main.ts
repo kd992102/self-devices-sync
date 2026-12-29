@@ -1,5 +1,5 @@
 import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
-import { claimPairingCode } from "./core/client";
+import { claimPairingCode, VaultDisconnectedError } from "./core/client";
 import { decodePairTicket, normalizeSixDigitCode, PAIR_TICKET_PREFIX } from "./core/pairing";
 import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
 import { createObsidianTransport, ObsidianSyncEngine } from "./obsidian/syncEngine";
@@ -314,6 +314,14 @@ export default class SelfHostedSyncPlugin extends Plugin {
         }
       }
     } catch (err) {
+      if (err instanceof VaultDisconnectedError) {
+        this.setStatus("Sync: disconnected");
+        new Notice(
+          `Sync for vault "${err.vaultId}" was disconnected on the server. Local files remain intact.`,
+          8000
+        );
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus("Sync: error", true);
       if (manual) {

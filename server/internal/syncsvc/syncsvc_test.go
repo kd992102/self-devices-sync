@@ -8,6 +8,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"obsidian-sync-server/internal/blobstore"
 	"obsidian-sync-server/internal/metastore"
@@ -83,9 +84,12 @@ func TestSyncServiceValidationAndHook(t *testing.T) {
 		t.Fatalf("unexpected FindMissingBlobs: %v %v", missing, err)
 	}
 
-	// Upload blob then commit
+	// Upload blob, register vault, then commit
 	if _, _, err := svc.PutBlob(hash, bytes.NewReader(payload)); err != nil {
 		t.Fatalf("PutBlob: %v", err)
+	}
+	if _, _, err := svc.RegisterVault(ctx, "default"); err != nil {
+		t.Fatalf("RegisterVault: %v", err)
 	}
 
 	res, err := svc.Commit(ctx, metastore.CommitInput{
@@ -102,15 +106,25 @@ func TestSyncServiceValidationAndHook(t *testing.T) {
 		t.Fatalf("expected PostCommitHook to receive rev 1, got %+v", hook.events)
 	}
 
-	vaults, err := svc.ListVaults(ctx)
+	vaults, err := svc.ListVaults(ctx, false)
 	if err != nil || len(vaults) != 1 || vaults[0].VaultID != "default" || vaults[0].FileCount != 1 || vaults[0].LastDeviceID != "dev-1" {
 		t.Fatalf("unexpected ListVaults: %+v err=%v", vaults, err)
 	}
 
-	if err := svc.DeleteVault(ctx, "default"); err != nil {
-		t.Fatalf("DeleteVault failed: %v", err)
+	// Disconnect retains git mirror (hook.deleted stays 0) until expiry or explicit purge
+	if _, err := svc.DisconnectVault(ctx, "default", 30*24*time.Hour); err != nil {
+		t.Fatalf("DisconnectVault failed: %v", err)
+	}
+	if len(hook.deleted) != 0 {
+		t.Fatalf("DisconnectVault must retain git mirror for 30 days, got deleted=%+v", hook.deleted)
+	}
+
+	// Simulate 31 days passing -> automatic expiry purge removes DB record + Git mirror
+	purged, err := svc.PurgeExpiredDisconnectedVaults(ctx, time.Now().Add(31*24*time.Hour))
+	if err != nil || purged != 1 {
+		t.Fatalf("expected 1 purged expired vault, got purged=%d err=%v", purged, err)
 	}
 	if len(hook.deleted) != 1 || hook.deleted[0] != "default" {
-		t.Fatalf("expected OnDeleteVault hook, got %+v", hook.deleted)
+		t.Fatalf("expected OnDeleteVault hook on purge, got %+v", hook.deleted)
 	}
 }
