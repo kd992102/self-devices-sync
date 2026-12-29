@@ -26,6 +26,10 @@ This guide walks through deploying `self-devices-sync` on an **Oracle Cloud Infr
 SSH into your new Ubuntu VM and run:
 
 ```bash
+# 0. (Recommended on 1 GB RAM E2.1.Micro) Add a 2 GB swap file for extra headroom
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
 # 1. Update OS and install Docker Engine + Compose v2
 sudo apt-get update && sudo apt-get upgrade -y
 curl -fsSL https://get.docker.com | sudo sh
@@ -74,10 +78,10 @@ Set these fields in `.env`:
 - `DISCONNECTED_RETENTION_DAYS=30`
 - `REVOKED_DEVICE_RETENTION_DAYS=3`
 
-Start the production stack:
+Start the production stack (pulls the prebuilt multi-arch image from GHCR — zero compilation RAM needed):
 
 ```bash
-docker compose -f docker-compose.oci-prod.yml up -d --build
+docker compose -f docker-compose.oci-prod.yml up -d
 ```
 
 Verify both containers and Tailscale HTTPS:
@@ -117,7 +121,8 @@ Optionally configure `GIT_MIRROR_REMOTE` in `.env` (or mirror `/data/backups` an
 ```bash
 cd ~/self-devices-sync
 git pull
-docker compose -f docker-compose.oci-prod.yml up -d --build --no-deps sync-server
+docker compose -f docker-compose.oci-prod.yml pull sync-server
+docker compose -f docker-compose.oci-prod.yml up -d --no-deps sync-server
 ```
 
 Because `sync-server` uses `--no-deps`, Tailscale stays continuously connected without dropping your TLS session.

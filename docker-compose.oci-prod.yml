@@ -21,9 +21,7 @@ services:
     restart: unless-stopped
 
   sync-server:
-    build:
-      context: .
-      dockerfile: server/Dockerfile
+    image: ${SYNC_SERVER_IMAGE:-ghcr.io/kd992102/self-devices-sync-server:latest}
     container_name: self-devices-sync-server
     network_mode: service:tailscale
     depends_on:
