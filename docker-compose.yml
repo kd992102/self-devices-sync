@@ -1,0 +1,44 @@
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: obsidian-sync-tailscale
+    hostname: ${TS_HOSTNAME:-obsidian-sync-dev}
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SERVE_CONFIG=/config/serve-config.json
+      - TS_USERSPACE=false
+    volumes:
+      - ts-state:/var/lib/tailscale
+      - ./tailscale/serve-config.json:/config/serve-config.json:ro
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      # 本機開發測試用（僅綁定本機 loopback）；上 OCI 正式環境時可移除
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+
+  sync-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: obsidian-sync-server
+    network_mode: service:tailscale
+    depends_on:
+      - tailscale
+    environment:
+      - LISTEN_ADDR=${LISTEN_ADDR:-:8080}
+      - DATA_DIR=/data
+      - SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN:-change-me-to-a-strong-random-token}
+      - MAX_BLOB_BYTES=${MAX_BLOB_BYTES:-52428800}
+      - GIT_MIRROR_ENABLED=${GIT_MIRROR_ENABLED:-true}
+      - GIT_MIRROR_REMOTE=${GIT_MIRROR_REMOTE:-}
+    volumes:
+      - sync-data:/data
+    restart: unless-stopped
+
+volumes:
+  ts-state:
+  sync-data:

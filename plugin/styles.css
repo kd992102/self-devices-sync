@@ -1,0 +1,104 @@
+.self-sync-status {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.self-sync-status.is-error {
+  color: var(--text-error);
+}
+
+.self-sync-muted {
+  color: var(--text-muted);
+  font-size: 0.88em;
+  margin-bottom: 12px;
+}
+
+.self-sync-vault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 16px;
+}
+
+.self-sync-vault-card {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 10px 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--background-primary);
+}
+
+.self-sync-vault-card.is-active {
+  border-color: var(--interactive-accent);
+  background: var(--background-secondary);
+}
+
+.self-sync-vault-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.95em;
+}
+
+.self-sync-badge {
+  font-size: 0.72em;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.self-sync-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+  margin-top: 12px;
+}
+
+.self-sync-history-item {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.self-sync-history-meta {
+  font-size: 0.82em;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+  margin-top: 2px;
+}
+
+.self-sync-history-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.self-sync-preview {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: var(--font-monospace);
+  font-size: 0.84em;
+}

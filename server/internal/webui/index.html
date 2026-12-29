@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Self Devices Sync — Console</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --surface-subtle: #f4f5f7;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --text: #111827;
+      --text-secondary: #4b5563;
+      --text-muted: #6b7280;
+      --primary: #111827;
+      --primary-text: #ffffff;
+      --primary-hover: #1f2937;
+      --accent: #2563eb;
+      --danger: #dc2626;
+      --danger-bg: rgba(220, 38, 38, 0.08);
+      --ok: #15803d;
+      --ok-bg: rgba(22, 163, 74, 0.1);
+      --radius: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0d11;
+        --surface: #12161d;
+        --surface-subtle: #181d26;
+        --border: #232936;
+        --border-strong: #323b4c;
+        --text: #f3f4f6;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8b95a7;
+        --primary: #f3f4f6;
+        --primary-text: #0b0d11;
+        --primary-hover: #ffffff;
+        --accent: #60a5fa;
+        --danger: #f87171;
+        --danger-bg: rgba(248, 113, 113, 0.12);
+        --ok: #4ade80;
+        --ok-bg: rgba(74, 222, 128, 0.12);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .topbar-inner {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 14px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: baseline; gap: 10px; }
+    .brand-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+    .brand-meta { font-size: 12px; color: var(--text-muted); font-family: var(--font-mono); }
+    .container { max-width: 920px; margin: 0 auto; padding: 28px 20px 64px; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 20px;
+      overflow: hidden;
+    }
+    .panel-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .panel-title { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+    .panel-desc { font-size: 13px; color: var(--text-muted); margin: 4px 0 0; }
+    .panel-body { padding: 20px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="text"], input[type="password"] {
+      flex: 1;
+      min-width: 220px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    input:focus { border-color: var(--accent); }
+    button {
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover:not(:disabled) { background: var(--surface-subtle); }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+    button.primary:hover:not(:disabled) { background: var(--primary-hover); }
+    button.danger {
+      border-color: transparent;
+      background: var(--danger-bg);
+      color: var(--danger);
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+    button.danger:hover:not(:disabled) { border-color: var(--danger); }
+    button.sm { height: 30px; padding: 0 10px; font-size: 12px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .pair-grid {
+      display: grid;
+      grid-template-columns: 1fr 200px;
+      gap: 24px;
+      align-items: center;
+      margin-top: 16px;
+      padding: 20px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    @media (max-width: 640px) { .pair-grid { grid-template-columns: 1fr; } }
+    .code-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .code-value {
+      font-family: var(--font-mono);
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      font-variant-numeric: tabular-nums;
+      margin: 4px 0 8px;
+      line-height: 1.1;
+    }
+    .progress-track {
+      height: 4px;
+      background: var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 10px 0 6px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 100%;
+      transition: width 0.5s linear;
+    }
+    .qr-frame {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      width: 200px;
+      height: 200px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      justify-self: center;
+    }
+    .qr-frame img { width: 100%; height: 100%; display: block; }
+    .url-box {
+      margin-top: 10px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      word-break: break-all;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th {
+      text-align: left;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      padding: 10px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+    td {
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    .td-right { text-align: right; }
+    .mono { font-family: var(--font-mono); font-size: 12px; }
+    .muted { color: var(--text-muted); font-size: 12px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .pill.active { background: var(--ok-bg); color: var(--ok); }
+    .pill.revoked { background: var(--danger-bg); color: var(--danger); }
+    .empty-state {
+      padding: 28px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+    .login-wrap { max-width: 440px; margin: 56px auto 0; }
+    .error-text { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 18px; }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      background: var(--primary);
+      color: var(--primary-text);
+      font-size: 13px;
+      font-weight: 500;
+      display: none;
+      z-index: 100;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    }
+    .hidden { display: none !important; }
+    .table-wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1 class="brand-title">Self Devices Sync</h1>
+        <span class="brand-meta" id="serverMeta">Admin Console</span>
+      </div>
+      <div class="row hidden" id="headerActions">
+        <button class="sm" id="refreshBtn">Refresh</button>
+        <button class="sm" id="logoutBtn">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Sign-in View -->
+    <section class="panel login-wrap" id="loginCard">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Administrator Sign In</h2>
+          <p class="panel-desc">Enter the server master token (SYNC_AUTH_TOKEN) to manage devices and vaults.</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="row">
+          <input type="password" id="tokenInput" placeholder="SYNC_AUTH_TOKEN" autocomplete="current-password" />
+          <button class="primary" id="loginBtn">Sign in</button>
+        </div>
+        <div class="error-text" id="loginErr"></div>
+        <div class="muted">Token is stored in browser sessionStorage only and cleared when the tab closes.</div>
+      </div>
+    </section>
+
+    <!-- Dashboard View -->
+    <div id="dashboard" class="hidden">
+      <!-- 1. Pair New Device -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Register New Device</h2>
+            <p class="panel-desc">Generate a single-use 6-digit pairing code and QR onboarding link valid for 3 minutes (invalidated after 5 failed attempts).</p>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="row">
+            <input type="text" id="deviceLabelInput" placeholder="Optional device label (e.g. Work MacBook, Personal Phone)" maxlength="64" />
+            <button class="primary" id="genPairBtn">Generate Pairing Code</button>
+          </div>
+
+          <div id="pairResult" class="pair-grid hidden">
+            <div>
+              <div class="code-label">One-time pairing code</div>
+              <div class="code-value" id="pairCodeText">000 000</div>
+              <div class="progress-track"><div class="progress-fill" id="timerFill"></div></div>
+              <div class="muted" id="pairCountdown">Expires in 180s</div>
+              <div class="row" style="margin-top: 12px;">
+                <button class="sm primary" id="copyJoinUrlBtn">Copy Join URL</button>
+                <button class="sm" id="copyCodeBtn">Copy 6-Digit Code</button>
+                <button class="sm" id="copyQrPayloadBtn">Copy Ticket String</button>
+              </div>
+              <div class="url-box" id="joinUrlPreview"></div>
+            </div>
+            <div class="qr-frame">
+              <img id="pairQrImg" alt="Device onboarding QR code" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Registered Devices -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Registered Devices</h2>
+            <p class="panel-desc">Each paired device holds an independent token that can be revoked without affecting other devices.</p>
+          </div>
+          <span class="muted mono" id="deviceCountMeta"></span>
+        </div>
+        <div class="table-wrap" id="deviceTableWrap"></div>
+      </section>
+
+      <!-- 3. Vaults & Storage Maintenance -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Remote Vaults</h2>
+            <p class="panel-desc">Authoritative list of vaults stored on this server.</p>
+          </div>
+          <button class="sm" id="gcBtn">Run Blob GC</button>
+        </div>
+        <div class="table-wrap" id="vaultTableWrap"></div>
+      </section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const TOKEN_KEY = "sds_admin_token";
+    let countdownTimer = null;
+    let currentPairing = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 3000);
+    }
+
+    function getToken() {
+      return sessionStorage.getItem(TOKEN_KEY) || "";
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function formatTime(iso) {
+      if (!iso) return "-";
+      try {
+        return new Date(iso).toLocaleString();
+      } catch {
+        return iso;
+      }
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const headers = Object.assign({ Authorization: "Bearer " + getToken() }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
+      if (!res.ok) {
+        throw new Error((json && json.error) || ("HTTP " + res.status));
+      }
+      return json;
+    }
+
+    async function loadDashboard() {
+      try {
+        const [ping, devRes, vaultRes] = await Promise.all([
+          apiFetch("/api/ping"),
+          apiFetch("/api/admin/devices"),
+          apiFetch("/api/vaults")
+        ]);
+        $("serverMeta").textContent =
+          `v${ping.version} | git-mirror:${ping.git_mirror_enabled ? "on" : "off"} | ${window.location.host}`;
+        renderDevices(devRes.devices || []);
+        renderVaults(vaultRes.vaults || []);
+        $("loginCard").classList.add("hidden");
+        $("dashboard").classList.remove("hidden");
+        $("headerActions").classList.remove("hidden");
+      } catch (err) {
+        sessionStorage.removeItem(TOKEN_KEY);
+        $("loginCard").classList.remove("hidden");
+        $("dashboard").classList.add("hidden");
+        $("headerActions").classList.add("hidden");
+        $("loginErr").textContent = "Authentication failed: " + err.message;
+      }
+    }
+
+    function renderDevices(devices) {
+      const wrap = $("deviceTableWrap");
+      const activeCount = devices.filter((d) => !d.revoked).length;
+      $("deviceCountMeta").textContent = `${activeCount} active / ${devices.length} total`;
+
+      if (devices.length === 0) {
+        wrap.innerHTML = `<div class="empty-state">No devices registered via pairing code yet.</div>`;
+        return;
+      }
+
+      const table = document.createElement("table");
+      table.innerHTML = `
+        <thead>
+          <tr>
+            <th>Device</th>
+            <th>Platform</th>
+            <th>Last Seen</th>
+            <th>Status</th>
+            <th class="td-right">Action</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      `;
+      const tbody = table.querySelector("tbody");
+      for (const d of devices) {
+        const tr = document.createElement("tr");
+        const pill = d.revoked
+          ? `<span class="pill revoked">Revoked</span>`
+          : `<span class="pill active">Active</span>`;
+        tr.innerHTML = `
+          <td>
+            <div><strong>${escapeHtml(d.name)}</strong></div>
+            <div class="muted mono">${escapeHtml(d.id)}</div>
+          </td>
+          <td class="mono">${escapeHtml(d.platform || "-")}</td>
+          <td class="muted">${escapeHtml(formatTime(d.last_seen_at))}</td>
+          <td>${pill}</td>
+          <td class="td-right"></td>
+        `;
+        if (!d.revoked) {
+          const btn = document.createElement("button");
+          btn.className = "danger";
+          btn.textContent = "Revoke";
+          btn.onclick = async () => {
+            if (!confirm(`Revoke access for "${d.name}" (${d.id})? The device will immediately lose sync access.`)) return;
+            try {
+              await apiFetch("/api/admin/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
+              showToast(`Revoked device: ${d.name}`);
+              await loadDashboard();
+            } catch (e) {
+              showToast("Revoke failed: " + e.message);
+            }
+          };
+          tr.lastElementChild.appendChild(btn);
+        } else {
+          tr.lastElementChild.innerHTML = `<span class="muted">-</span>`;
+        }
+        tbody.appendChild(tr);
+      }
+      wrap.innerHTML = "";
+      wrap.appendChild(table);
+    }
+
+    function renderVaults(vaults) {
+      const wrap = $("vaultTableWrap");
+      if (vaults.length === 0) {
+        wrap.innerHTML = `<div class="empty-state">No vaults registered on this server yet.</div>`;
+        return;
+      }
+
+      const table = document.createElement("table");
+      table.innerHTML = `
+        <thead>
+          <tr>
+            <th>Vault ID</th>
+            <th>Files</th>
+            <th>Revision</th>
+            <th>Last Device</th>
+            <th>Updated</th>
+            <th class="td-right">Action</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      `;
+      const tbody = table.querySelector("tbody");
+      for (const v of vaults) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><strong>${escapeHtml(v.vault_id)}</strong></td>
+          <td class="mono">${v.file_count}</td>
+          <td class="mono">rev ${v.latest_rev}</td>
+          <td class="mono muted">${escapeHtml(v.last_device_id || "-")}</td>
+          <td class="muted">${escapeHtml(formatTime(v.updated_at))}</td>
+          <td class="td-right"></td>
+        `;
+        const delBtn = document.createElement("button");
+        delBtn.className = "danger";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = async () => {
+          if (!confirm(`Delete remote vault "${v.vault_id}" and its server Git mirror? Local copies on devices are untouched.`)) return;
+          try {
+            await apiFetch("/api/vaults/" + encodeURIComponent(v.vault_id), { method: "DELETE" });
+            showToast(`Deleted remote vault: ${v.vault_id}`);
+            await loadDashboard();
+          } catch (e) {
+            showToast("Delete failed: " + e.message);
+          }
+        };
+        tr.lastElementChild.appendChild(delBtn);
+        tbody.appendChild(tr);
+      }
+      wrap.innerHTML = "";
+      wrap.appendChild(table);
+    }
+
+    function startCountdown(expiresAtIso, ttlSeconds) {
+      clearInterval(countdownTimer);
+      const expMs = Date.parse(expiresAtIso);
+      const totalMs = (ttlSeconds || 180) * 1000;
+      const tick = () => {
+        const rem = Math.max(0, expMs - Date.now());
+        const sec = Math.ceil(rem / 1000);
+        $("timerFill").style.width = ((rem / totalMs) * 100).toFixed(1) + "%";
+        if (sec <= 0) {
+          $("pairCountdown").textContent = "Expired. Generate a new code to pair another device.";
+          clearInterval(countdownTimer);
+        } else {
+          $("pairCountdown").textContent = `Expires in ${sec}s (single-use, invalidated after 5 failed attempts)`;
+        }
+      };
+      tick();
+      countdownTimer = setInterval(tick, 500);
+    }
+
+    $("loginBtn").onclick = async () => {
+      const tok = $("tokenInput").value.trim();
+      if (!tok) return;
+      $("loginErr").textContent = "";
+      sessionStorage.setItem(TOKEN_KEY, tok);
+      await loadDashboard();
+    };
+    $("tokenInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("loginBtn").click();
+    });
+
+    $("logoutBtn").onclick = () => {
+      sessionStorage.removeItem(TOKEN_KEY);
+      $("tokenInput").value = "";
+      $("pairResult").classList.add("hidden");
+      clearInterval(countdownTimer);
+      $("loginCard").classList.remove("hidden");
+      $("dashboard").classList.add("hidden");
+      $("headerActions").classList.add("hidden");
+    };
+
+    $("refreshBtn").onclick = () => loadDashboard();
+
+    $("genPairBtn").onclick = async () => {
+      const btn = $("genPairBtn");
+      btn.disabled = true;
+      try {
+        const label = $("deviceLabelInput").value.trim();
+        const res = await apiFetch("/api/admin/pairing-codes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label, server_url: window.location.origin })
+        });
+        currentPairing = res;
+        $("pairCodeText").textContent = res.formatted_code;
+        $("pairQrImg").src = res.qr_png_data_url;
+        $("joinUrlPreview").textContent = res.join_url;
+        $("pairResult").classList.remove("hidden");
+        startCountdown(res.expires_at, res.ttl_seconds);
+        showToast("Pairing code generated");
+      } catch (e) {
+        showToast("Failed to generate code: " + e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    $("copyJoinUrlBtn").onclick = async () => {
+      if (!currentPairing) return;
+      try {
+        await navigator.clipboard.writeText(currentPairing.join_url);
+        showToast("Copied join URL");
+      } catch {
+        showToast("Copy join URL manually from the box below");
+      }
+    };
+
+    $("copyCodeBtn").onclick = async () => {
+      if (!currentPairing) return;
+      try {
+        await navigator.clipboard.writeText(currentPairing.code);
+        showToast("Copied code: " + currentPairing.code);
+      } catch {
+        showToast("Code: " + currentPairing.code);
+      }
+    };
+
+    $("copyQrPayloadBtn").onclick = async () => {
+      if (!currentPairing) return;
+      try {
+        await navigator.clipboard.writeText(currentPairing.qr_payload);
+        showToast("Copied pairing ticket string");
+      } catch {
+        showToast("Unable to access clipboard");
+      }
+    };
+
+    $("gcBtn").onclick = async () => {
+      try {
+        const rep = await apiFetch("/api/admin/gc", { method: "POST" });
+        const kb = (rep.freed_bytes / 1024).toFixed(1);
+        showToast(`GC complete: scanned ${rep.scanned}, removed ${rep.deleted} orphan blobs (${kb} KB freed)`);
+      } catch (e) {
+        showToast("GC failed: " + e.message);
+      }
+    };
+
+    if (getToken()) {
+      loadDashboard();
+    }
+  </script>
+</body>
+</html>

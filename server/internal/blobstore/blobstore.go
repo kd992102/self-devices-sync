@@ -1,0 +1,222 @@
+package blobstore
+
+import (
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+var (
+	ErrInvalidHash  = errors.New("invalid sha256 hash")
+	ErrHashMismatch = errors.New("content hash does not match expected hash")
+	ErrTooLarge     = errors.New("blob exceeds maximum allowed size")
+	ErrNotFound     = errors.New("blob not found")
+)
+
+var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// Store persists content-addressed gzip-compressed blobs on disk.
+type Store struct {
+	root     string
+	tmpDir   string
+	maxBytes int64
+}
+
+func New(root string, maxBytes int64) (*Store, error) {
+	if maxBytes <= 0 {
+		maxBytes = 50 * 1024 * 1024 // 50 MiB default
+	}
+	tmpDir := filepath.Join(root, ".tmp")
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create blob tmp dir: %w", err)
+	}
+	return &Store{
+		root:     root,
+		tmpDir:   tmpDir,
+		maxBytes: maxBytes,
+	}, nil
+}
+
+func ValidateHash(hash string) bool {
+	return hashPattern.MatchString(hash)
+}
+
+func (s *Store) blobPath(hash string) string {
+	return filepath.Join(s.root, hash[0:2], hash[2:4], hash+".gz")
+}
+
+func (s *Store) Has(hash string) bool {
+	if !ValidateHash(hash) {
+		return false
+	}
+	info, err := os.Stat(s.blobPath(hash))
+	return err == nil && !info.IsDir()
+}
+
+// Put streams r, verifies its SHA-256 matches expectedHash, gzip-compresses it,
+// and atomically places it into the content-addressed store.
+func (s *Store) Put(expectedHash string, r io.Reader) (size int64, existed bool, err error) {
+	if !ValidateHash(expectedHash) {
+		return 0, false, ErrInvalidHash
+	}
+
+	tmpFile, err := os.CreateTemp(s.tmpDir, "upload-*.tmp")
+	if err != nil {
+		return 0, false, fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	gzw := gzip.NewWriter(tmpFile)
+	limited := io.LimitReader(r, s.maxBytes+1)
+
+	n, err := io.Copy(io.MultiWriter(hasher, gzw), limited)
+	if err != nil {
+		_ = gzw.Close()
+		return 0, false, fmt.Errorf("stream blob: %w", err)
+	}
+	if n > s.maxBytes {
+		_ = gzw.Close()
+		return 0, false, ErrTooLarge
+	}
+	if err := gzw.Close(); err != nil {
+		return 0, false, fmt.Errorf("finalize gzip: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return 0, false, fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return 0, false, fmt.Errorf("close temp file: %w", err)
+	}
+
+	actualHash := hex.EncodeToString(hasher.Sum(nil))
+	if actualHash != expectedHash {
+		return 0, false, ErrHashMismatch
+	}
+
+	dst := s.blobPath(expectedHash)
+	if _, statErr := os.Stat(dst); statErr == nil {
+		return n, true, nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return 0, false, fmt.Errorf("create shard dir: %w", err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return 0, false, fmt.Errorf("commit blob file: %w", err)
+	}
+	cleanup = false
+	return n, false, nil
+}
+
+type gzipReadCloser struct {
+	gz *gzip.Reader
+	f  *os.File
+}
+
+func (g *gzipReadCloser) Read(p []byte) (int, error) {
+	return g.gz.Read(p)
+}
+
+func (g *gzipReadCloser) Close() error {
+	err1 := g.gz.Close()
+	err2 := g.f.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+// Open returns a reader over the decompressed raw bytes of the blob.
+func (s *Store) Open(hash string) (io.ReadCloser, error) {
+	if !ValidateHash(hash) {
+		return nil, ErrInvalidHash
+	}
+	f, err := os.Open(s.blobPath(hash))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("open blob: %w", err)
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("open gzip reader: %w", err)
+	}
+	return &gzipReadCloser{gz: gz, f: f}, nil
+}
+
+func (s *Store) ReadAll(hash string) ([]byte, error) {
+	rc, err := s.Open(hash)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+func (s *Store) Delete(hash string) error {
+	if !ValidateHash(hash) {
+		return ErrInvalidHash
+	}
+	err := os.Remove(s.blobPath(hash))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+type BlobInfo struct {
+	Hash      string
+	DiskBytes int64
+}
+
+// ListAll enumerates all persisted blobs in the content-addressed store.
+func (s *Store) ListAll() ([]BlobInfo, error) {
+	out := []BlobInfo{}
+	err := filepath.WalkDir(s.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".tmp" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".gz") {
+			return nil
+		}
+		hash := strings.TrimSuffix(name, ".gz")
+		if !ValidateHash(hash) {
+			return nil
+		}
+		info, statErr := d.Info()
+		if statErr != nil {
+			return nil
+		}
+		out = append(out, BlobInfo{
+			Hash:      hash,
+			DiskBytes: info.Size(),
+		})
+		return nil
+	})
+	return out, err
+}

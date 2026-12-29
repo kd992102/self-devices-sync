@@ -1,0 +1,326 @@
+import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
+import { claimPairingCode } from "./core/client";
+import { decodePairTicket, normalizeSixDigitCode, PAIR_TICKET_PREFIX } from "./core/pairing";
+import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
+import { createObsidianTransport, ObsidianSyncEngine } from "./obsidian/syncEngine";
+import { FileHistoryModal } from "./ui/historyModal";
+import { SelfSyncSettingTab } from "./ui/settingsTab";
+
+function defaultDeviceId(): string {
+  const os = Platform.isIosApp
+    ? "ios"
+    : Platform.isAndroidApp
+      ? "android"
+      : Platform.isWin
+        ? "win"
+        : Platform.isMacOS
+          ? "mac"
+          : "linux";
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `${os}-${rand}`;
+}
+
+const DEFAULT_SETTINGS: PluginSettings = {
+  serverUrl: "",
+  authToken: "",
+  vaultId: "",
+  deviceId: "",
+  encryptionMode: "none",
+  syncNonTextFiles: false,
+  maxNonTextMB: 20,
+  syncObsidianConfig: false,
+  customIgnorePatterns: [],
+  autoSyncOnEdit: true,
+  debounceSeconds: 3,
+  pollIntervalSeconds: 30
+};
+
+const DEFAULT_STATE: SyncState = {
+  baseRev: 0,
+  baseManifest: {},
+  hashCache: {},
+  lastSyncAt: ""
+};
+
+export default class SelfHostedSyncPlugin extends Plugin {
+  data!: PersistedPluginData;
+  engine!: ObsidianSyncEngine;
+
+  private statusBarEl: HTMLElement | null = null;
+  private debounceTimer: number | null = null;
+  private pollTimer: number | null = null;
+  private lastResumeSyncAt = 0;
+
+  async onload(): Promise<void> {
+    await this.loadPluginData();
+
+    this.engine = new ObsidianSyncEngine(
+      this.app,
+      this.manifest.id,
+      () => this.data.settings,
+      () => this.data.state,
+      () => this.savePluginData()
+    );
+
+    this.addSettingTab(new SelfSyncSettingTab(this.app, this));
+
+    // Native Obsidian Deep Link handler across Windows / macOS / Linux / iOS / Android:
+    // obsidian://self-devices-sync-pair?ticket=sdspair://v1/...
+    // or obsidian://self-devices-sync-pair?url=https://...&code=482915
+    this.registerObsidianProtocolHandler("self-devices-sync-pair", async (params) => {
+      await this.handleDeepLinkPair(params);
+    });
+
+    this.addRibbonIcon("refresh-cw", "Self Devices Sync: Sync Now", () => {
+      void this.triggerSync(true);
+    });
+
+    this.addCommand({
+      id: "sync-now",
+      name: "Sync vault now",
+      callback: () => {
+        void this.triggerSync(true);
+      }
+    });
+
+    this.addCommand({
+      id: "view-current-file-history",
+      name: "View current file version history",
+      callback: () => {
+        const active = this.app.workspace.getActiveFile();
+        if (!active) {
+          new Notice("Open a note first to view its version history.");
+          return;
+        }
+        new FileHistoryModal(this.app, this, active.path).open();
+      }
+    });
+
+    if (!Platform.isMobile) {
+      this.statusBarEl = this.addStatusBarItem();
+      this.statusBarEl.addClass("self-sync-status");
+      this.statusBarEl.addEventListener("click", () => {
+        void this.triggerSync(true);
+      });
+      this.setStatus(
+        this.data.settings.vaultId
+          ? `Sync (${this.data.settings.vaultId}): rev ${this.data.state.baseRev}`
+          : "Sync: no vault selected"
+      );
+    }
+
+    const onVaultChange = (file: TAbstractFile) => {
+      if (!this.data.settings.autoSyncOnEdit) return;
+      if (this.engine.shouldIgnoreVaultEvent(file.path)) return;
+      this.scheduleDebouncedSync();
+    };
+
+    this.registerEvent(this.app.vault.on("create", onVaultChange));
+    this.registerEvent(this.app.vault.on("modify", onVaultChange));
+    this.registerEvent(this.app.vault.on("delete", onVaultChange));
+    this.registerEvent(this.app.vault.on("rename", (file) => onVaultChange(file)));
+
+    this.resetPollTimer();
+
+    // Auto-pull when returning to Obsidian from background (mobile & desktop)
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      if (!this.isConfigured()) return;
+      if (this.engine.isSyncing()) return;
+      const now = Date.now();
+      if (now - this.lastResumeSyncAt < 5000) return;
+      this.lastResumeSyncAt = now;
+      void this.triggerSync(false);
+    });
+
+    // Initial pull after workspace layout is ready
+    this.app.workspace.onLayoutReady(() => {
+      if (this.isConfigured()) {
+        void this.triggerSync(false);
+      }
+    });
+  }
+
+  async handleDeepLinkPair(params: Record<string, string>): Promise<void> {
+    try {
+      let targetUrl = "";
+      let code = "";
+
+      if (params.ticket) {
+        const rawTicket = params.ticket.startsWith(PAIR_TICKET_PREFIX)
+          ? params.ticket
+          : PAIR_TICKET_PREFIX + params.ticket;
+        const decoded = decodePairTicket(rawTicket);
+        targetUrl = decoded.url;
+        code = decoded.code;
+      } else if (params.url && params.code) {
+        targetUrl = params.url.trim().replace(/\/+$/, "");
+        code = normalizeSixDigitCode(params.code);
+      }
+
+      if (!targetUrl || code.length !== 6) {
+        new Notice("Invalid pairing link or missing 6-digit code.", 6000);
+        return;
+      }
+
+      new Notice("Registering device via pairing link...");
+      const platform = Platform.isIosApp
+        ? "ios"
+        : Platform.isAndroidApp
+          ? "android"
+          : Platform.isWin
+            ? "win"
+            : Platform.isMacOS
+              ? "mac"
+              : "linux";
+
+      const claimed = await claimPairingCode(
+        targetUrl,
+        code,
+        this.data.settings.deviceId || `${platform}-device`,
+        platform,
+        createObsidianTransport()
+      );
+
+      this.data.settings.serverUrl = targetUrl;
+      this.data.settings.authToken = claimed.auth_token;
+      this.data.settings.deviceId = claimed.device.id;
+      await this.savePluginData();
+
+      new Notice(`Device registered (${claimed.device.name}). Select a vault in Settings to start syncing.`, 7000);
+
+      const appWithSetting = this.app as unknown as {
+        setting?: { open?: () => void; openTabById?: (id: string) => void };
+      };
+      appWithSetting.setting?.open?.();
+      appWithSetting.setting?.openTabById?.(this.manifest.id);
+    } catch (err) {
+      new Notice(
+        `Device registration failed: ${err instanceof Error ? err.message : String(err)}`,
+        8000
+      );
+    }
+  }
+
+  isConfigured(): boolean {
+    const s = this.data.settings;
+    return Boolean(s.serverUrl && s.authToken && s.vaultId);
+  }
+
+  onunload(): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  async loadPluginData(): Promise<void> {
+    const raw = (await this.loadData()) as Partial<PersistedPluginData> | null;
+    const settings: PluginSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(raw?.settings ?? {})
+    };
+    if (!settings.deviceId) {
+      settings.deviceId = defaultDeviceId();
+    }
+    const state: SyncState = {
+      ...DEFAULT_STATE,
+      ...(raw?.state ?? {}),
+      baseManifest: raw?.state?.baseManifest ?? {},
+      hashCache: raw?.state?.hashCache ?? {}
+    };
+    this.data = { settings, state };
+  }
+
+  async savePluginData(): Promise<void> {
+    await this.saveData(this.data);
+  }
+
+  resetPollTimer(): void {
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    const sec = this.data.settings.pollIntervalSeconds;
+    if (sec > 0) {
+      this.pollTimer = window.setInterval(() => {
+        if (this.isConfigured() && !this.engine.isSyncing()) {
+          void this.triggerSync(false);
+        }
+      }, sec * 1000);
+      this.registerInterval(this.pollTimer);
+    }
+  }
+
+  private scheduleDebouncedSync(): void {
+    if (!this.isConfigured()) return;
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+    }
+    const ms = Math.max(1, this.data.settings.debounceSeconds) * 1000;
+    this.debounceTimer = window.setTimeout(() => {
+      this.debounceTimer = null;
+      void this.triggerSync(false);
+    }, ms);
+  }
+
+  private setStatus(text: string, isError = false): void {
+    if (!this.statusBarEl) return;
+    this.statusBarEl.setText(text);
+    this.statusBarEl.toggleClass("is-error", isError);
+  }
+
+  async triggerSync(manual: boolean): Promise<void> {
+    if (!this.data.settings.serverUrl || !this.data.settings.authToken) {
+      if (manual) {
+        new Notice("Configure Server URL and register this device in Self Devices Sync settings first.");
+      }
+      return;
+    }
+    if (!this.data.settings.vaultId) {
+      if (manual) {
+        new Notice("Select or register a vault under Remote Vaults in Self Devices Sync settings.");
+      }
+      return;
+    }
+    if (this.engine.isSyncing()) {
+      if (manual) new Notice("Sync is already in progress.");
+      return;
+    }
+
+    this.setStatus("Sync: syncing...");
+    try {
+      const summary = await this.engine.syncNow();
+      this.setStatus(`Sync (${this.data.settings.vaultId}): rev ${summary.rev}`);
+      if (summary.conflicts > 0) {
+        new Notice(
+          `Sync complete (rev ${summary.rev}). ${summary.conflicts} conflict(s) detected and saved as separate conflict copies.`,
+          8000
+        );
+      } else if (manual) {
+        if (summary.noop) {
+          new Notice(
+            `Up to date (rev ${summary.rev} | local: ${summary.localScanned}, skipped: ${summary.localSkipped}, remote: ${summary.remoteActive})`,
+            5000
+          );
+        } else {
+          new Notice(
+            `Sync complete (rev ${summary.rev}): uploaded ${summary.uploaded}, downloaded ${summary.downloaded}, deleted local ${summary.deletedLocal} / remote ${summary.deletedRemote}`
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus("Sync: error", true);
+      if (manual) {
+        new Notice(`Sync failed: ${msg}`, 6000);
+      } else {
+        console.error(`[${this.manifest.id}] background sync error:`, err);
+      }
+    }
+  }
+}

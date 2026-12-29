@@ -1,0 +1,23 @@
+# Standalone mode (without Tailscale sidecar).
+# Pair with Caddy, Nginx, or Cloudflare Tunnel to terminate HTTPS in front of 127.0.0.1:8080.
+services:
+  sync-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: self-devices-sync-server
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - LISTEN_ADDR=:8080
+      - DATA_DIR=/data
+      - SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN:?SYNC_AUTH_TOKEN must be set in .env}
+      - MAX_BLOB_BYTES=${MAX_BLOB_BYTES:-52428800}
+      - GIT_MIRROR_ENABLED=${GIT_MIRROR_ENABLED:-true}
+      - GIT_MIRROR_REMOTE=${GIT_MIRROR_REMOTE:-}
+    volumes:
+      - sync-data:/data
+    restart: unless-stopped
+
+volumes:
+  sync-data:

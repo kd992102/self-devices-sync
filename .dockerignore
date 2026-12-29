@@ -1,0 +1,10 @@
+.env
+.git
+.github
+docs
+scripts
+plugin/node_modules
+plugin/dist
+*.db
+*.db-wal
+*.db-shm

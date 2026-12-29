@@ -1,0 +1,10 @@
+{
+  "id": "self-devices-sync",
+  "name": "Self Devices Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Self-hosted cross-device differential sync and Git-mirrored backup across Windows, macOS, Linux, iOS, and Android.",
+  "author": "kd992102",
+  "authorUrl": "https://github.com/kd992102/self-devices-sync",
+  "isDesktopOnly": false
+}

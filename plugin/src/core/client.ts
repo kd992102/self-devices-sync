@@ -1,0 +1,242 @@
+import {
+  ClaimPairingResponse,
+  CommitRequest,
+  CommitResponse,
+  FileHistoryResponse,
+  GCReport,
+  PingResponse,
+  RemoteManifest,
+  VaultListResponse,
+  VaultSummary
+} from "./types";
+
+export interface HttpRequestOptions {
+  url: string;
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  headers?: Record<string, string>;
+  body?: string | ArrayBuffer;
+  contentType?: string;
+}
+
+export interface HttpResponse {
+  status: number;
+  json: unknown;
+  arrayBuffer: ArrayBuffer;
+  text: string;
+}
+
+export type HttpTransport = (req: HttpRequestOptions) => Promise<HttpResponse>;
+
+export class RevisionConflictError extends Error {
+  constructor(
+    public readonly latestRev: number,
+    public readonly baseRev: number
+  ) {
+    super(`Revision conflict: base_rev=${baseRev}, latest_rev=${latestRev}`);
+    this.name = "RevisionConflictError";
+  }
+}
+
+export class SyncApiClient {
+  private readonly baseUrl: string;
+
+  constructor(
+    serverUrl: string,
+    private readonly authToken: string,
+    private readonly vaultId: string,
+    private readonly transport: HttpTransport
+  ) {
+    this.baseUrl = serverUrl.replace(/\/+$/, "");
+  }
+
+  private authHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      Authorization: `Bearer ${this.authToken}`,
+      ...(extra ?? {})
+    };
+  }
+
+  private vaultBase(): string {
+    return `${this.baseUrl}/api/vaults/${encodeURIComponent(this.vaultId)}`;
+  }
+
+  async ping(): Promise<PingResponse> {
+    const res = await this.transport({
+      url: `${this.baseUrl}/api/ping`,
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`Ping failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return res.json as PingResponse;
+  }
+
+  async listVaults(): Promise<VaultSummary[]> {
+    const res = await this.transport({
+      url: `${this.baseUrl}/api/vaults`,
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`List vaults failed (HTTP ${res.status}): ${res.text}`);
+    }
+    const data = res.json as VaultListResponse;
+    return data.vaults ?? [];
+  }
+
+  async deleteVault(vaultId: string): Promise<void> {
+    const res = await this.transport({
+      url: `${this.baseUrl}/api/vaults/${encodeURIComponent(vaultId)}`,
+      method: "DELETE",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`Delete vault failed (HTTP ${res.status}): ${res.text}`);
+    }
+  }
+
+  async runGC(dryRun = false): Promise<GCReport> {
+    const res = await this.transport({
+      url: `${this.baseUrl}/api/admin/gc${dryRun ? "?dry_run=true" : ""}`,
+      method: "POST",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`GC failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return res.json as GCReport;
+  }
+
+  async getManifest(): Promise<RemoteManifest> {
+    const res = await this.transport({
+      url: `${this.vaultBase()}/manifest`,
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`Get manifest failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return res.json as RemoteManifest;
+  }
+
+  async findMissingBlobs(hashes: string[]): Promise<string[]> {
+    if (hashes.length === 0) return [];
+    const res = await this.transport({
+      url: `${this.vaultBase()}/blobs/missing`,
+      method: "POST",
+      headers: this.authHeaders(),
+      contentType: "application/json",
+      body: JSON.stringify({ hashes })
+    });
+    if (res.status !== 200) {
+      throw new Error(`Find missing blobs failed (HTTP ${res.status}): ${res.text}`);
+    }
+    const data = res.json as { missing?: string[] };
+    return data.missing ?? [];
+  }
+
+  async uploadBlob(hash: string, bytes: Uint8Array): Promise<void> {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const res = await this.transport({
+      url: `${this.vaultBase()}/blobs/${encodeURIComponent(hash)}`,
+      method: "PUT",
+      headers: this.authHeaders(),
+      contentType: "application/octet-stream",
+      body: copy.buffer
+    });
+    if (res.status !== 200) {
+      throw new Error(`Upload blob ${hash.slice(0, 8)} failed (HTTP ${res.status}): ${res.text}`);
+    }
+  }
+
+  async downloadBlob(hash: string): Promise<Uint8Array> {
+    const res = await this.transport({
+      url: `${this.vaultBase()}/blobs/${encodeURIComponent(hash)}`,
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`Download blob ${hash.slice(0, 8)} failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return new Uint8Array(res.arrayBuffer);
+  }
+
+  async commit(req: CommitRequest): Promise<CommitResponse> {
+    const res = await this.transport({
+      url: `${this.vaultBase()}/commit`,
+      method: "POST",
+      headers: this.authHeaders(),
+      contentType: "application/json",
+      body: JSON.stringify(req)
+    });
+    if (res.status === 409) {
+      const body = (res.json ?? {}) as { latest_rev?: number; base_rev?: number };
+      throw new RevisionConflictError(body.latest_rev ?? 0, body.base_rev ?? req.base_rev);
+    }
+    if (res.status !== 200) {
+      throw new Error(`Commit failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return res.json as CommitResponse;
+  }
+
+  async getFileHistory(path: string, limit = 30): Promise<FileHistoryResponse> {
+    const url = `${this.vaultBase()}/history?path=${encodeURIComponent(path)}&limit=${limit}`;
+    const res = await this.transport({
+      url,
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    if (res.status !== 200) {
+      throw new Error(`Get history failed (HTTP ${res.status}): ${res.text}`);
+    }
+    return res.json as FileHistoryResponse;
+  }
+}
+
+export async function claimPairingCode(
+  serverUrl: string,
+  code: string,
+  deviceName: string,
+  platform: string,
+  transport: HttpTransport
+): Promise<ClaimPairingResponse> {
+  const baseUrl = serverUrl.replace(/\/+$/, "");
+  const res = await transport({
+    url: `${baseUrl}/api/pair/claim`,
+    method: "POST",
+    contentType: "application/json",
+    body: JSON.stringify({
+      code,
+      device_name: deviceName,
+      platform
+    })
+  });
+  if (res.status !== 200) {
+    const errBody = (res.json ?? {}) as { error?: string };
+    throw new Error(errBody.error || `Registration failed (HTTP ${res.status}): ${res.text}`);
+  }
+  return res.json as ClaimPairingResponse;
+}
+
+export async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  const max = Math.max(1, Math.min(limit, items.length));
+  let idx = 0;
+  const runners: Promise<void>[] = [];
+  for (let i = 0; i < max; i++) {
+    runners.push(
+      (async () => {
+        while (idx < items.length) {
+          const current = items[idx++];
+          await worker(current);
+        }
+      })()
+    );
+  }
+  await Promise.all(runners);
+}

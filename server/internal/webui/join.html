@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Device Setup — Self Devices Sync</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --surface-subtle: #f4f5f7;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --text: #111827;
+      --text-secondary: #4b5563;
+      --text-muted: #6b7280;
+      --primary: #111827;
+      --primary-text: #ffffff;
+      --primary-hover: #1f2937;
+      --accent: #2563eb;
+      --radius: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0d11;
+        --surface: #12161d;
+        --surface-subtle: #181d26;
+        --border: #232936;
+        --border-strong: #323b4c;
+        --text: #f3f4f6;
+        --text-secondary: #cbd5e1;
+        --text-muted: #8b95a7;
+        --primary: #f3f4f6;
+        --primary-text: #0b0d11;
+        --primary-hover: #ffffff;
+        --accent: #60a5fa;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .topbar-inner {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 14px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand-title { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+    .meta-mono { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+    .container { max-width: 760px; margin: 0 auto; padding: 28px 20px 64px; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .panel-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .panel-title { font-size: 14px; font-weight: 600; margin: 0; }
+    .panel-desc { font-size: 13px; color: var(--text-muted); margin: 4px 0 0; }
+    .panel-body { padding: 20px; }
+    .code-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding: 14px 16px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 16px;
+    }
+    .code-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .code-value {
+      font-family: var(--font-mono);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.1;
+      margin-top: 2px;
+    }
+    .tabs {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      padding: 3px;
+      margin-bottom: 16px;
+    }
+    .tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+    .btn, button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover, button:hover { background: var(--surface-subtle); }
+    .btn.primary, button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+    .btn.primary:hover, button.primary:hover { background: var(--primary-hover); }
+    .btn.full { width: 100%; height: 42px; font-size: 14px; }
+    .btn.sm, button.sm { height: 30px; padding: 0 10px; font-size: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    label { display: block; font-size: 12px; font-weight: 500; color: var(--text-secondary); margin-bottom: 6px; }
+    input[type="text"] {
+      width: 100%;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      margin-bottom: 12px;
+    }
+    pre {
+      margin: 0 0 12px;
+      padding: 12px 14px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: var(--text);
+    }
+    ol { padding-left: 20px; margin: 0 0 16px; color: var(--text-secondary); }
+    ol li { margin-bottom: 8px; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--surface-subtle);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      background: var(--primary);
+      color: var(--primary-text);
+      font-size: 13px;
+      font-weight: 500;
+      display: none;
+      z-index: 100;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1 class="brand-title">Self Devices Sync — Device Setup</h1>
+      <span class="meta-mono" id="serverOriginMeta"></span>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="panel hidden" id="invalidCard">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Invalid or Incomplete Pairing Link</h2>
+          <p class="panel-desc">Generate a new 6-digit pairing code and QR link from the admin console.</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <a class="btn primary" href="/">Open Admin Console</a>
+      </div>
+    </section>
+
+    <div id="validContent" class="hidden">
+      <!-- Pairing Ticket Summary + Direct Obsidian Deep Link -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Direct Registration (Plugin Already Installed)</h2>
+            <p class="panel-desc">Opens Obsidian directly, exchanges this single-use code for a dedicated device token, and opens the remote vault picker.</p>
+          </div>
+          <span class="meta-mono" id="osBadge"></span>
+        </div>
+        <div class="panel-body">
+          <div class="code-row">
+            <div>
+              <div class="code-label">One-time pairing code</div>
+              <div class="code-value" id="codeDisplay">000 000</div>
+            </div>
+            <div class="row">
+              <button class="sm" id="copyCodeBtn">Copy Code</button>
+              <button class="sm" id="copyTicketBtn">Copy Ticket</button>
+            </div>
+          </div>
+          <a id="obsidianDeepLink" class="btn primary full" href="#">Open in Obsidian and Register Device</a>
+        </div>
+      </section>
+
+      <!-- First-Time Installation per Platform -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">First-Time Plugin Installation</h2>
+            <p class="panel-desc">Choose your platform to install the plugin and register this device.</p>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="tabs" role="tablist">
+            <button class="tab" data-tab="win" id="tabWin">Windows</button>
+            <button class="tab" data-tab="unix" id="tabUnix">macOS / Linux</button>
+            <button class="tab" data-tab="mobile" id="tabMobile">iOS / Android</button>
+          </div>
+
+          <div id="paneWin" class="hidden">
+            <label for="winVaultPath">Target Obsidian vault folder path</label>
+            <input type="text" id="winVaultPath" value="C:\Users\YourName\Documents\MyVault" />
+            <pre id="winCmdPre"></pre>
+            <button class="primary" id="copyWinBtn">Copy PowerShell Command</button>
+          </div>
+
+          <div id="paneUnix" class="hidden">
+            <label for="unixVaultPath">Target Obsidian vault folder path</label>
+            <input type="text" id="unixVaultPath" value="~/Documents/MyVault" />
+            <pre id="unixCmdPre"></pre>
+            <button class="primary" id="copyUnixBtn">Copy Shell Command</button>
+          </div>
+
+          <div id="paneMobile" class="hidden">
+            <ol>
+              <li>Install <strong>Self Devices Sync</strong> in Obsidian via <strong>BRAT</strong>, or download the three plugin files below into <code>.obsidian/plugins/self-devices-sync/</code> inside your vault.</li>
+              <li>Enable <strong>Self Devices Sync</strong> under <em>Settings &gt; Community plugins</em>.</li>
+              <li>Return to this page and tap <strong>Open in Obsidian and Register Device</strong> above.</li>
+            </ol>
+            <div class="row">
+              <a class="btn sm" href="/plugin/main.js" download="main.js">Download main.js</a>
+              <a class="btn sm" href="/plugin/manifest.json" download="manifest.json">Download manifest.json</a>
+              <a class="btn sm" href="/plugin/styles.css" download="styles.css">Download styles.css</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+    }
+
+    function detectOS() {
+      const ua = navigator.userAgent || "";
+      if (/iPad|iPhone|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) return "iOS";
+      if (/Android/i.test(ua)) return "Android";
+      if (/Win/i.test(ua)) return "Windows";
+      if (/Mac/i.test(ua)) return "macOS";
+      return "Linux";
+    }
+
+    function decodeBase64Url(str) {
+      let b64 = str.replace(/-/g, "+").replace(/_/g, "/");
+      while (b64.length % 4 !== 0) b64 += "=";
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+
+    function selectTab(tab) {
+      for (const id of ["win", "unix", "mobile"]) {
+        const cap = id.charAt(0).toUpperCase() + id.slice(1);
+        $("tab" + cap).classList.toggle("active", id === tab);
+        $("pane" + cap).classList.toggle("hidden", id !== tab);
+      }
+    }
+
+    function init() {
+      const os = detectOS();
+      $("osBadge").textContent = "Detected: " + os;
+      $("serverOriginMeta").textContent = window.location.host;
+
+      const params = new URLSearchParams(window.location.search);
+      const rawT = (params.get("t") || "").trim();
+      let ticket = null;
+      let ticketStr = "";
+
+      if (rawT) {
+        try {
+          const parsed = JSON.parse(decodeBase64Url(rawT));
+          if (parsed && parsed.v === 1 && parsed.code && String(parsed.code).length === 6) {
+            ticket = {
+              url: (parsed.url || window.location.origin).replace(/\/+$/, ""),
+              code: String(parsed.code)
+            };
+            ticketStr = "sdspair://v1/" + rawT;
+          }
+        } catch {}
+      }
+
+      if (!ticket) {
+        $("invalidCard").classList.remove("hidden");
+        return;
+      }
+
+      $("validContent").classList.remove("hidden");
+      $("codeDisplay").textContent = ticket.code.slice(0, 3) + " " + ticket.code.slice(3);
+      $("obsidianDeepLink").href = `obsidian://self-devices-sync-pair?ticket=${encodeURIComponent(ticketStr)}`;
+
+      $("copyCodeBtn").onclick = async () => {
+        try { await navigator.clipboard.writeText(ticket.code); showToast("Copied code: " + ticket.code); }
+        catch { showToast("Code: " + ticket.code); }
+      };
+      $("copyTicketBtn").onclick = async () => {
+        try { await navigator.clipboard.writeText(ticketStr); showToast("Copied pairing ticket"); }
+        catch { showToast("Unable to access clipboard"); }
+      };
+
+      const updateCmds = () => {
+        const wp = $("winVaultPath").value.trim() || "C:\\Users\\YourName\\Documents\\MyVault";
+        const up = $("unixVaultPath").value.trim() || "~/Documents/MyVault";
+        $("winCmdPre").textContent = `$env:SDS_VAULT="${wp}"; $env:SDS_CODE="${ticket.code}"; $env:SDS_URL="${ticket.url}"; irm "${ticket.url}/install.ps1" | iex`;
+        $("unixCmdPre").textContent = `curl -fsSL "${ticket.url}/install.sh" | bash -s -- "${up}" "${ticket.code}" "${ticket.url}"`;
+      };
+      updateCmds();
+      $("winVaultPath").addEventListener("input", updateCmds);
+      $("unixVaultPath").addEventListener("input", updateCmds);
+
+      $("copyWinBtn").onclick = async () => {
+        try { await navigator.clipboard.writeText($("winCmdPre").textContent); showToast("Copied PowerShell command"); }
+        catch { showToast("Copy command manually"); }
+      };
+      $("copyUnixBtn").onclick = async () => {
+        try { await navigator.clipboard.writeText($("unixCmdPre").textContent); showToast("Copied shell command"); }
+        catch { showToast("Copy command manually"); }
+      };
+
+      for (const btn of document.querySelectorAll(".tab")) {
+        btn.onclick = () => selectTab(btn.dataset.tab);
+      }
+      if (os === "iOS" || os === "Android") {
+        selectTab("mobile");
+      } else if (os === "Windows") {
+        selectTab("win");
+      } else {
+        selectTab("unix");
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
