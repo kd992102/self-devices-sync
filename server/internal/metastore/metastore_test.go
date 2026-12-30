@@ -2,7 +2,9 @@ package metastore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -171,5 +173,109 @@ func TestMetaStoreCommitSnapshotsAndConflict(t *testing.T) {
 	devs, err := store.ListDevices(ctx)
 	if err != nil || len(devs) != 1 || devs[0].ID != "dev-active" {
 		t.Fatalf("expected only dev-active remaining, got %+v err=%v", devs, err)
+	}
+}
+
+func TestMetaStoreV1ToV2MigrationAndBackup(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Create a genuine legacy v1 SQLite database before opening with v2 metastore.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	legacySQL := `
+CREATE TABLE vaults (
+	vault_id TEXT PRIMARY KEY,
+	vault_uid TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'active',
+	latest_rev INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	disconnected_at TEXT NOT NULL DEFAULT '',
+	purge_after TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE revisions (
+	vault_id TEXT NOT NULL,
+	rev INTEGER NOT NULL,
+	device_id TEXT NOT NULL,
+	message TEXT NOT NULL DEFAULT '',
+	change_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (vault_id, rev)
+);
+CREATE TABLE revision_changes (
+	vault_id TEXT NOT NULL,
+	rev INTEGER NOT NULL,
+	path TEXT NOT NULL,
+	op TEXT NOT NULL,
+	hash TEXT NOT NULL DEFAULT '',
+	size INTEGER NOT NULL DEFAULT 0,
+	mtime_ms INTEGER NOT NULL DEFAULT 0,
+	encryption TEXT NOT NULL DEFAULT 'none',
+	is_text INTEGER NOT NULL DEFAULT 1,
+	PRIMARY KEY (vault_id, rev, path)
+);
+CREATE TABLE current_files (
+	vault_id TEXT NOT NULL,
+	path TEXT NOT NULL,
+	hash TEXT NOT NULL DEFAULT '',
+	size INTEGER NOT NULL DEFAULT 0,
+	mtime_ms INTEGER NOT NULL DEFAULT 0,
+	deleted INTEGER NOT NULL DEFAULT 0,
+	encryption TEXT NOT NULL DEFAULT 'none',
+	is_text INTEGER NOT NULL DEFAULT 1,
+	updated_rev INTEGER NOT NULL,
+	PRIMARY KEY (vault_id, path)
+);
+CREATE TABLE devices (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	platform TEXT NOT NULL DEFAULT '',
+	token_hash TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL,
+	revoked INTEGER NOT NULL DEFAULT 0,
+	revoked_at TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO vaults VALUES ('MyVault', 'uid-legacy', 'active', 1, '2026-01-01T00:00:00Z', '', '');
+INSERT INTO revisions VALUES ('MyVault', 1, 'laptop-1', 'init', 1, '2026-01-01T00:00:00Z');
+INSERT INTO revision_changes VALUES ('MyVault', 1, 'hello.md', 'upsert', 'abcd', 42, 1000, 'none', 1);
+INSERT INTO current_files VALUES ('MyVault', 'hello.md', 'abcd', 42, 1000, 0, 'none', 1, 1);
+INSERT INTO devices VALUES ('laptop-1', 'Laptop', 'win', 'tokhash-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, '');
+`
+	if _, err := rawDB.Exec(legacySQL); err != nil {
+		t.Fatalf("seed legacy v1 db: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// Open with v2 metastore -> should auto-backup & migrate seamlessly
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open v2 on legacy db failed: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := os.Stat(dbPath + ".pre-v2.bak"); err != nil {
+		t.Fatalf("expected pre-v2 backup file to exist: %v", err)
+	}
+
+	m, err := store.GetManifest(ctx, "MyVault")
+	if err != nil || m.VaultUID != "uid-legacy" || m.Rev != 1 || len(m.Files) != 1 || m.Files[0].Path != "hello.md" {
+		t.Fatalf("legacy vault data mismatch after migration: %+v err=%v", m, err)
+	}
+
+	// Rebind default admin email via MigrateDefaultOwnerEmail
+	if err := store.MigrateDefaultOwnerEmail(ctx, "owner@example.com"); err != nil {
+		t.Fatalf("MigrateDefaultOwnerEmail: %v", err)
+	}
+	u, err := store.GetUserByEmail(ctx, "owner@example.com")
+	if err != nil || u.ID != DefaultOwnerID || u.Role != "admin" {
+		t.Fatalf("expected default owner rebound to owner@example.com: %+v err=%v", u, err)
+	}
+
+	dev, err := store.AuthenticateDevice(ctx, "tokhash-1")
+	if err != nil || dev.OwnerUserID != DefaultOwnerID || dev.OwnerEmail != "owner@example.com" {
+		t.Fatalf("legacy device should authenticate under migrated owner: %+v err=%v", dev, err)
 	}
 }

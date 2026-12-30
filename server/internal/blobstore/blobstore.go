@@ -14,16 +14,24 @@ import (
 	"strings"
 )
 
+const DefaultOwnerID = "default"
+
 var (
 	ErrInvalidHash  = errors.New("invalid sha256 hash")
+	ErrInvalidOwner = errors.New("invalid blob owner id")
 	ErrHashMismatch = errors.New("content hash does not match expected hash")
 	ErrTooLarge     = errors.New("blob exceeds maximum allowed size")
 	ErrNotFound     = errors.New("blob not found")
 )
 
-var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	hashPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	ownerPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+)
 
-// Store persists content-addressed gzip-compressed blobs on disk.
+// Store persists content-addressed gzip-compressed blobs on disk, isolated per owner.
+// The legacy "default" owner uses <root>/<aa>/<bb>/<hash>.gz for full backward compatibility,
+// while additional users use <root>/users/<owner>/<aa>/<bb>/<hash>.gz.
 type Store struct {
 	root     string
 	tmpDir   string
@@ -49,28 +57,60 @@ func ValidateHash(hash string) bool {
 	return hashPattern.MatchString(hash)
 }
 
-func (s *Store) blobPath(hash string) string {
-	return filepath.Join(s.root, hash[0:2], hash[2:4], hash+".gz")
+func NormalizeOwner(ownerID string) (string, error) {
+	if ownerID == "" || ownerID == DefaultOwnerID {
+		return DefaultOwnerID, nil
+	}
+	if !ownerPattern.MatchString(ownerID) || ownerID == "users" {
+		return "", fmt.Errorf("%w: %q", ErrInvalidOwner, ownerID)
+	}
+	return ownerID, nil
+}
+
+func (s *Store) ownerRoot(ownerID string) string {
+	if ownerID == "" || ownerID == DefaultOwnerID {
+		return s.root
+	}
+	return filepath.Join(s.root, "users", ownerID)
+}
+
+func (s *Store) blobPath(ownerID, hash string) string {
+	return filepath.Join(s.ownerRoot(ownerID), hash[0:2], hash[2:4], hash+".gz")
 }
 
 func (s *Store) Has(hash string) bool {
-	if !ValidateHash(hash) {
-		return false
-	}
-	info, err := os.Stat(s.blobPath(hash))
-	return err == nil && !info.IsDir()
+	return s.HasForUser(DefaultOwnerID, hash)
 }
 
-// Put streams r, verifies its SHA-256 matches expectedHash, gzip-compresses it,
-// and atomically places it into the content-addressed store.
+func (s *Store) HasForUser(ownerID, hash string) bool {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil || !ValidateHash(hash) {
+		return false
+	}
+	info, statErr := os.Stat(s.blobPath(owner, hash))
+	return statErr == nil && !info.IsDir()
+}
+
+// Put streams r into the default owner's CAS store.
 func (s *Store) Put(expectedHash string, r io.Reader) (size int64, existed bool, err error) {
+	rawSize, _, existed, err := s.PutForUser(DefaultOwnerID, expectedHash, r)
+	return rawSize, existed, err
+}
+
+// PutForUser streams r, verifies its SHA-256 matches expectedHash, gzip-compresses it,
+// and atomically places it into the owner's isolated content-addressed store.
+func (s *Store) PutForUser(ownerID, expectedHash string, r io.Reader) (rawSize int64, diskBytes int64, existed bool, err error) {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return 0, 0, false, err
+	}
 	if !ValidateHash(expectedHash) {
-		return 0, false, ErrInvalidHash
+		return 0, 0, false, ErrInvalidHash
 	}
 
 	tmpFile, err := os.CreateTemp(s.tmpDir, "upload-*.tmp")
 	if err != nil {
-		return 0, false, fmt.Errorf("create temp file: %w", err)
+		return 0, 0, false, fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -88,40 +128,45 @@ func (s *Store) Put(expectedHash string, r io.Reader) (size int64, existed bool,
 	n, err := io.Copy(io.MultiWriter(hasher, gzw), limited)
 	if err != nil {
 		_ = gzw.Close()
-		return 0, false, fmt.Errorf("stream blob: %w", err)
+		return 0, 0, false, fmt.Errorf("stream blob: %w", err)
 	}
 	if n > s.maxBytes {
 		_ = gzw.Close()
-		return 0, false, ErrTooLarge
+		return 0, 0, false, ErrTooLarge
 	}
 	if err := gzw.Close(); err != nil {
-		return 0, false, fmt.Errorf("finalize gzip: %w", err)
+		return 0, 0, false, fmt.Errorf("finalize gzip: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
-		return 0, false, fmt.Errorf("sync temp file: %w", err)
+		return 0, 0, false, fmt.Errorf("sync temp file: %w", err)
+	}
+	tmpInfo, statErr := tmpFile.Stat()
+	var gzSize int64
+	if statErr == nil {
+		gzSize = tmpInfo.Size()
 	}
 	if err := tmpFile.Close(); err != nil {
-		return 0, false, fmt.Errorf("close temp file: %w", err)
+		return 0, 0, false, fmt.Errorf("close temp file: %w", err)
 	}
 
 	actualHash := hex.EncodeToString(hasher.Sum(nil))
 	if actualHash != expectedHash {
-		return 0, false, ErrHashMismatch
+		return 0, 0, false, ErrHashMismatch
 	}
 
-	dst := s.blobPath(expectedHash)
-	if _, statErr := os.Stat(dst); statErr == nil {
-		return n, true, nil
+	dst := s.blobPath(owner, expectedHash)
+	if existingInfo, err := os.Stat(dst); err == nil {
+		return n, existingInfo.Size(), true, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return 0, false, fmt.Errorf("create shard dir: %w", err)
+		return 0, 0, false, fmt.Errorf("create shard dir: %w", err)
 	}
 	if err := os.Rename(tmpPath, dst); err != nil {
-		return 0, false, fmt.Errorf("commit blob file: %w", err)
+		return 0, 0, false, fmt.Errorf("commit blob file: %w", err)
 	}
 	cleanup = false
-	return n, false, nil
+	return n, gzSize, false, nil
 }
 
 type gzipReadCloser struct {
@@ -142,12 +187,21 @@ func (g *gzipReadCloser) Close() error {
 	return err2
 }
 
-// Open returns a reader over the decompressed raw bytes of the blob.
+// Open returns a reader over the decompressed raw bytes of a blob in the default owner's store.
 func (s *Store) Open(hash string) (io.ReadCloser, error) {
+	return s.OpenForUser(DefaultOwnerID, hash)
+}
+
+// OpenForUser returns a reader over the decompressed raw bytes of a blob in ownerID's store.
+func (s *Store) OpenForUser(ownerID, hash string) (io.ReadCloser, error) {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return nil, err
+	}
 	if !ValidateHash(hash) {
 		return nil, ErrInvalidHash
 	}
-	f, err := os.Open(s.blobPath(hash))
+	f, err := os.Open(s.blobPath(owner, hash))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
@@ -163,7 +217,11 @@ func (s *Store) Open(hash string) (io.ReadCloser, error) {
 }
 
 func (s *Store) ReadAll(hash string) ([]byte, error) {
-	rc, err := s.Open(hash)
+	return s.ReadAllForUser(DefaultOwnerID, hash)
+}
+
+func (s *Store) ReadAllForUser(ownerID, hash string) ([]byte, error) {
+	rc, err := s.OpenForUser(ownerID, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -172,30 +230,64 @@ func (s *Store) ReadAll(hash string) ([]byte, error) {
 }
 
 func (s *Store) Delete(hash string) error {
+	return s.DeleteForUser(DefaultOwnerID, hash)
+}
+
+func (s *Store) DeleteForUser(ownerID, hash string) error {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return err
+	}
 	if !ValidateHash(hash) {
 		return ErrInvalidHash
 	}
-	err := os.Remove(s.blobPath(hash))
+	err = os.Remove(s.blobPath(owner, hash))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
+// DeleteOwnerDir removes all stored blobs for a non-default user.
+func (s *Store) DeleteOwnerDir(ownerID string) error {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return err
+	}
+	if owner == DefaultOwnerID {
+		return nil
+	}
+	return os.RemoveAll(s.ownerRoot(owner))
+}
+
 type BlobInfo struct {
+	OwnerID   string
 	Hash      string
 	DiskBytes int64
 }
 
-// ListAll enumerates all persisted blobs in the content-addressed store.
-func (s *Store) ListAll() ([]BlobInfo, error) {
+// ListForUser enumerates all persisted blobs owned by ownerID.
+func (s *Store) ListForUser(ownerID string) ([]BlobInfo, error) {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return nil, err
+	}
+	base := s.ownerRoot(owner)
+	if _, statErr := os.Stat(base); errors.Is(statErr, os.ErrNotExist) {
+		return []BlobInfo{}, nil
+	}
+
 	out := []BlobInfo{}
-	err := filepath.WalkDir(s.root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err = filepath.WalkDir(base, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if d.IsDir() {
 			if d.Name() == ".tmp" {
+				return filepath.SkipDir
+			}
+			// When listing default owner (at root), skip the multi-user "users" subtree.
+			if owner == DefaultOwnerID && path == filepath.Join(s.root, "users") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -213,10 +305,52 @@ func (s *Store) ListAll() ([]BlobInfo, error) {
 			return nil
 		}
 		out = append(out, BlobInfo{
+			OwnerID:   owner,
 			Hash:      hash,
 			DiskBytes: info.Size(),
 		})
 		return nil
 	})
 	return out, err
+}
+
+// UserDiskBytes returns total compressed on-disk bytes stored for ownerID.
+func (s *Store) UserDiskBytes(ownerID string) (int64, error) {
+	blobs, err := s.ListForUser(ownerID)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, b := range blobs {
+		total += b.DiskBytes
+	}
+	return total, nil
+}
+
+// ListAll enumerates all persisted blobs across all owners in the content-addressed store.
+func (s *Store) ListAll() ([]BlobInfo, error) {
+	out, err := s.ListForUser(DefaultOwnerID)
+	if err != nil {
+		return nil, err
+	}
+
+	usersDir := filepath.Join(s.root, "users")
+	entries, readErr := os.ReadDir(usersDir)
+	if readErr != nil {
+		if errors.Is(readErr, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, readErr
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		userBlobs, uErr := s.ListForUser(ent.Name())
+		if uErr != nil {
+			continue
+		}
+		out = append(out, userBlobs...)
+	}
+	return out, nil
 }

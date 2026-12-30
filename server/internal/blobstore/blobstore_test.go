@@ -93,3 +93,33 @@ func TestBlobStoreValidationErrors(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 }
+
+func TestBlobStorePerUserIsolation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New(dir, 1024*1024)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	payload := []byte("shared-content-test")
+	hash := sha256Hex(payload)
+
+	if _, _, existed, err := store.PutForUser("usr_alice", hash, bytes.NewReader(payload)); err != nil || existed {
+		t.Fatalf("PutForUser alice failed: existed=%v err=%v", existed, err)
+	}
+	if !store.HasForUser("usr_alice", hash) {
+		t.Fatalf("expected alice to have blob")
+	}
+	if store.HasForUser("usr_bob", hash) || store.Has(hash) {
+		t.Fatalf("bob and default must not see alice's blob")
+	}
+
+	aliceList, err := store.ListForUser("usr_alice")
+	if err != nil || len(aliceList) != 1 || aliceList[0].OwnerID != "usr_alice" {
+		t.Fatalf("unexpected alice ListForUser: %+v err=%v", aliceList, err)
+	}
+	allList, err := store.ListAll()
+	if err != nil || len(allList) != 1 || allList[0].OwnerID != "usr_alice" {
+		t.Fatalf("unexpected ListAll: %+v err=%v", allList, err)
+	}
+}
