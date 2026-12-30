@@ -62,7 +62,7 @@
       background: var(--surface);
     }
     .topbar-inner {
-      max-width: 920px;
+      max-width: 960px;
       margin: 0 auto;
       padding: 14px 20px;
       display: flex;
@@ -71,10 +71,10 @@
       gap: 12px;
       flex-wrap: wrap;
     }
-    .brand { display: flex; align-items: baseline; gap: 10px; }
+    .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
     .brand-title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
     .brand-meta { font-size: 12px; color: var(--text-muted); font-family: var(--font-mono); }
-    .container { max-width: 920px; margin: 0 auto; padding: 28px 20px 64px; }
+    .container { max-width: 960px; margin: 0 auto; padding: 28px 20px 64px; }
     .panel {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -95,9 +95,7 @@
     .panel-desc { font-size: 13px; color: var(--text-muted); margin: 4px 0 0; }
     .panel-body { padding: 20px; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    input[type="text"], input[type="password"] {
-      flex: 1;
-      min-width: 220px;
+    input[type="text"], input[type="password"], input[type="email"], input[type="number"], select {
       height: 36px;
       padding: 0 12px;
       border-radius: 6px;
@@ -109,7 +107,9 @@
       outline: none;
       transition: border-color 0.15s ease;
     }
-    input:focus { border-color: var(--accent); }
+    input[type="text"], input[type="password"], input[type="email"] { flex: 1; min-width: 200px; }
+    input[type="number"] { width: 110px; }
+    input:focus, select:focus { border-color: var(--accent); }
     button {
       height: 36px;
       padding: 0 14px;
@@ -162,9 +162,9 @@
     }
     .code-value {
       font-family: var(--font-mono);
-      font-size: 36px;
+      font-size: 34px;
       font-weight: 700;
-      letter-spacing: 0.14em;
+      letter-spacing: 0.12em;
       font-variant-numeric: tabular-nums;
       margin: 4px 0 8px;
       line-height: 1.1;
@@ -242,6 +242,7 @@
     .pill.active { background: var(--ok-bg); color: var(--ok); }
     .pill.revoked { background: var(--danger-bg); color: var(--danger); }
     .pill.archived { background: var(--surface-subtle); color: var(--text-secondary); border: 1px solid var(--border-strong); }
+    .pill.e2ee { background: rgba(37, 99, 235, 0.12); color: var(--accent); }
     .empty-state {
       padding: 28px 20px;
       text-align: center;
@@ -308,6 +309,16 @@
       transition: width 0.3s ease;
     }
     .disk-bar-fill.is-high { background: var(--danger); }
+    .section-divider {
+      margin: 28px 0 16px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
   </style>
 </head>
 <body>
@@ -315,9 +326,10 @@
     <div class="topbar-inner">
       <div class="brand">
         <h1 class="brand-title">Self Devices Sync</h1>
-        <span class="brand-meta" id="serverMeta">Admin Console</span>
+        <span class="brand-meta" id="serverMeta">Console</span>
       </div>
       <div class="row hidden" id="headerActions">
+        <span class="muted mono" id="userIdentityMeta"></span>
         <button class="sm" id="refreshBtn">Refresh</button>
         <button class="sm" id="logoutBtn">Sign out</button>
       </div>
@@ -325,8 +337,8 @@
   </header>
 
   <main class="container">
-    <!-- Sign-in View -->
-    <section class="panel login-wrap" id="loginCard">
+    <!-- Token Sign-in View (shown only in token mode) -->
+    <section class="panel login-wrap hidden" id="loginCard">
       <div class="panel-header">
         <div>
           <h2 class="panel-title">Administrator Sign In</h2>
@@ -343,55 +355,50 @@
       </div>
     </section>
 
-    <!-- Dashboard View -->
+    <!-- Access Denied View (Cloudflare Access user not on allowlist) -->
+    <section class="panel login-wrap hidden" id="deniedCard">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Access Denied</h2>
+          <p class="panel-desc" id="deniedMessage">Your account is not authorized on this sync server.</p>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="muted">Ask the server administrator to add your email address to the allowlist.</div>
+      </div>
+    </section>
+
+    <!-- Main Dashboard -->
     <div id="dashboard" class="hidden">
-      <!-- 0. Storage Overview -->
-      <section class="panel">
+      <!-- Personal Storage Quota (always shown for signed-in user) -->
+      <section class="panel" id="myQuotaPanel">
         <div class="panel-header">
           <div>
-            <h2 class="panel-title">Storage Overview</h2>
-            <p class="panel-desc">Live disk consumption of /data on the server host and deduplicated service storage breakdown.</p>
+            <h2 class="panel-title">My Storage Quota</h2>
+            <p class="panel-desc" id="myQuotaDesc">Deduplicated encrypted blob usage for your account.</p>
           </div>
-          <button class="sm" id="gcBtn">Run Blob GC</button>
+          <span class="pill e2ee hidden" id="e2eePolicyBadge">E2EE Required</span>
         </div>
         <div class="panel-body">
-          <div class="metrics-grid">
-            <div class="metric-box">
-              <div class="metric-label">Host Disk (/data)</div>
-              <div class="metric-value" id="metricDisk">-</div>
-              <div class="metric-sub" id="metricDiskSub">-</div>
-            </div>
-            <div class="metric-box">
-              <div class="metric-label">Service Total</div>
-              <div class="metric-value" id="metricServiceTotal">-</div>
-              <div class="metric-sub" id="metricDbSub">-</div>
-            </div>
-            <div class="metric-box">
-              <div class="metric-label">Blobs (CAS + gzip)</div>
-              <div class="metric-value" id="metricBlobs">-</div>
-              <div class="metric-sub" id="metricBlobCount">-</div>
-            </div>
-            <div class="metric-box">
-              <div class="metric-label">Git Mirrors</div>
-              <div class="metric-value" id="metricGit">-</div>
-              <div class="metric-sub">plain-text history</div>
-            </div>
+          <div class="row" style="justify-content: space-between;">
+            <strong class="mono" id="myQuotaValue">-</strong>
+            <span class="muted mono" id="myQuotaSub">-</span>
           </div>
-          <div class="disk-bar-track"><div class="disk-bar-fill" id="diskBarFill"></div></div>
+          <div class="disk-bar-track"><div class="disk-bar-fill" id="myQuotaBarFill"></div></div>
         </div>
       </section>
 
-      <!-- 1. Pair New Device -->
+      <!-- Pair New Device -->
       <section class="panel">
         <div class="panel-header">
           <div>
             <h2 class="panel-title">Register New Device</h2>
-            <p class="panel-desc">Generate a single-use 6-digit pairing code and QR onboarding link valid for 3 minutes (invalidated after 5 failed attempts).</p>
+            <p class="panel-desc">Generate a single-use pairing code and QR onboarding link valid for 3 minutes (bound strictly to your account).</p>
           </div>
         </div>
         <div class="panel-body">
           <div class="row">
-            <input type="text" id="deviceLabelInput" placeholder="Optional device label (e.g. Work MacBook, Personal Phone)" maxlength="64" />
+            <input type="text" id="deviceLabelInput" placeholder="Optional device label (e.g. Work Laptop, Personal Phone)" maxlength="64" />
             <button class="primary" id="genPairBtn">Generate Pairing Code</button>
           </div>
 
@@ -403,7 +410,7 @@
               <div class="muted" id="pairCountdown">Expires in 180s</div>
               <div class="row" style="margin-top: 12px;">
                 <button class="sm primary" id="copyJoinUrlBtn">Copy Join URL</button>
-                <button class="sm" id="copyCodeBtn">Copy 6-Digit Code</button>
+                <button class="sm" id="copyCodeBtn">Copy Code</button>
                 <button class="sm" id="copyQrPayloadBtn">Copy Ticket String</button>
               </div>
               <div class="url-box" id="joinUrlPreview"></div>
@@ -415,39 +422,104 @@
         </div>
       </section>
 
-      <!-- 2. Registered Devices -->
+      <!-- My Registered Devices -->
       <section class="panel">
         <div class="panel-header">
           <div>
-            <h2 class="panel-title">Registered Devices</h2>
-            <p class="panel-desc">Each paired device holds an independent token that can be revoked individually. Revoked device records are automatically cleared after 3 days.</p>
+            <h2 class="panel-title">My Registered Devices</h2>
+            <p class="panel-desc">Each paired device holds an independent revocable token. Revoked records are cleared automatically after 3 days.</p>
           </div>
           <span class="muted mono" id="deviceCountMeta"></span>
         </div>
         <div class="table-wrap" id="deviceTableWrap"></div>
       </section>
 
-      <!-- 3. Vaults & Storage Maintenance -->
+      <!-- My Active Remote Vaults -->
       <section class="panel">
         <div class="panel-header">
           <div>
-            <h2 class="panel-title">Active Remote Vaults</h2>
-            <p class="panel-desc">Disconnecting a vault stops sync on all devices (keeping local device files intact) and retains its Git history for 30 days before automatic purge.</p>
+            <h2 class="panel-title">My Active Vaults</h2>
+            <p class="panel-desc">Disconnecting stops sync on all your devices (local notes remain untouched) and retains archives for 30 days.</p>
           </div>
         </div>
         <div class="table-wrap" id="vaultTableWrap"></div>
       </section>
 
-      <!-- 4. Disconnected Vaults (30-Day Git Archive) -->
+      <!-- My Disconnected Vaults -->
       <section class="panel hidden" id="archivedVaultsPanel">
         <div class="panel-header">
           <div>
-            <h2 class="panel-title">Disconnected Vaults (Git Archive Retention)</h2>
-            <p class="panel-desc">Sync is disabled. Re-registering the same vault name before expiration resumes its Git history; otherwise the Git archive is purged automatically.</p>
+            <h2 class="panel-title">My Disconnected Vaults</h2>
+            <p class="panel-desc">Sync is disabled. Re-register before expiration to resume, or purge now.</p>
           </div>
         </div>
         <div class="table-wrap" id="archivedVaultTableWrap"></div>
       </section>
+
+      <!-- ================= ADMIN SECTION ================= -->
+      <div id="adminSection" class="hidden">
+        <div class="section-divider">Server Administration</div>
+
+        <!-- Host Storage Overview -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Host Storage Overview</h2>
+              <p class="panel-desc">Live disk consumption of /data across all users and deduplicated service storage breakdown.</p>
+            </div>
+            <button class="sm" id="gcBtn">Run Blob GC</button>
+          </div>
+          <div class="panel-body">
+            <div class="metrics-grid">
+              <div class="metric-box">
+                <div class="metric-label">Host Disk (/data)</div>
+                <div class="metric-value" id="metricDisk">-</div>
+                <div class="metric-sub" id="metricDiskSub">-</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">Service Total</div>
+                <div class="metric-value" id="metricServiceTotal">-</div>
+                <div class="metric-sub" id="metricDbSub">-</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">Blobs (CAS + gzip)</div>
+                <div class="metric-value" id="metricBlobs">-</div>
+                <div class="metric-sub" id="metricBlobCount">-</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">Git Mirrors</div>
+                <div class="metric-value" id="metricGit">-</div>
+                <div class="metric-sub">plain-text history</div>
+              </div>
+            </div>
+            <div class="disk-bar-track"><div class="disk-bar-fill" id="diskBarFill"></div></div>
+          </div>
+        </section>
+
+        <!-- Allowed Users & Quotas -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title">Allowed Users &amp; Quotas</h2>
+              <p class="panel-desc">Manage allowlisted emails for Cloudflare Access multi-user sync and configure per-user storage quotas.</p>
+            </div>
+          </div>
+          <div class="panel-body" style="border-bottom: 1px solid var(--border);">
+            <div class="row">
+              <input type="email" id="newUserEmail" placeholder="friend@gmail.com" />
+              <input type="text" id="newUserName" placeholder="Display name (optional)" style="max-width: 180px;" />
+              <select id="newUserRole">
+                <option value="member">Member</option>
+                <option value="admin">Admin</option>
+              </select>
+              <input type="number" id="newUserQuotaMB" value="3072" min="64" step="256" title="Quota in MB" />
+              <span class="muted">MB</span>
+              <button class="primary" id="addUserBtn">Add User</button>
+            </div>
+          </div>
+          <div class="table-wrap" id="usersTableWrap"></div>
+        </section>
+      </div>
     </div>
   </main>
 
@@ -457,6 +529,7 @@
     const TOKEN_KEY = "sds_admin_token";
     let countdownTimer = null;
     let currentPairing = null;
+    let currentProfile = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -465,7 +538,7 @@
       el.textContent = msg;
       el.style.display = "block";
       clearTimeout(el._t);
-      el._t = setTimeout(() => { el.style.display = "none"; }, 3000);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 3200);
     }
 
     function getToken() {
@@ -480,23 +553,7 @@
 
     function formatTime(iso) {
       if (!iso) return "-";
-      try {
-        return new Date(iso).toLocaleString();
-      } catch {
-        return iso;
-      }
-    }
-
-    async function apiFetch(path, opts = {}) {
-      const headers = Object.assign({ Authorization: "Bearer " + getToken() }, opts.headers || {});
-      const res = await fetch(path, Object.assign({}, opts, { headers }));
-      const text = await res.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch {}
-      if (!res.ok) {
-        throw new Error((json && json.error) || ("HTTP " + res.status));
-      }
-      return json;
+      try { return new Date(iso).toLocaleString(); } catch { return iso; }
     }
 
     function formatBytes(bytes) {
@@ -505,14 +562,47 @@
       const units = ["KB", "MB", "GB", "TB"];
       let v = n / 1024;
       let idx = 0;
-      while (v >= 1024 && idx < units.length - 1) {
-        v /= 1024;
-        idx++;
-      }
+      while (v >= 1024 && idx < units.length - 1) { v /= 1024; idx++; }
       return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`;
     }
 
-    function renderStorage(stats) {
+    function daysUntil(iso) {
+      if (!iso) return "-";
+      const ms = Date.parse(iso) - Date.now();
+      if (ms <= 0) return "due for purge";
+      return `${Math.ceil(ms / (24 * 60 * 60 * 1000))}d remaining`;
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      const tok = getToken();
+      if (tok) headers.Authorization = "Bearer " + tok;
+      const res = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
+      if (!res.ok) {
+        const err = new Error((json && json.error) || ("HTTP " + res.status));
+        err.status = res.status;
+        throw err;
+      }
+      return json;
+    }
+
+    function renderMyQuota(st) {
+      const used = Number((st && st.blobs_bytes) || 0);
+      const quota = Number((st && st.quota_bytes) || 0);
+      const pct = quota > 0 ? Math.min(100, (used * 100) / quota) : 0;
+      $("myQuotaValue").textContent = quota > 0
+        ? `${formatBytes(used)} / ${formatBytes(quota)} (${pct.toFixed(1)}%)`
+        : `${formatBytes(used)} used`;
+      $("myQuotaSub").textContent = `${(st && st.blob_count) || 0} unique blobs`;
+      const fill = $("myQuotaBarFill");
+      fill.style.width = `${pct.toFixed(1)}%`;
+      fill.classList.toggle("is-high", pct >= 85);
+    }
+
+    function renderHostStorage(stats) {
       const disk = (stats && stats.disk) || {};
       const svc = (stats && stats.service) || {};
       if (disk.total_bytes > 0) {
@@ -533,38 +623,13 @@
       $("metricGit").textContent = formatBytes(svc.git_mirrors_bytes || 0);
     }
 
-    async function loadDashboard() {
-      try {
-        const [ping, devRes, vaultRes, storageRes] = await Promise.all([
-          apiFetch("/api/ping"),
-          apiFetch("/api/admin/devices"),
-          apiFetch("/api/admin/vaults"),
-          apiFetch("/api/admin/storage")
-        ]);
-        $("serverMeta").textContent =
-          `v${ping.version} | git-mirror:${ping.git_mirror_enabled ? "on" : "off"} | ${window.location.host}`;
-        renderStorage(storageRes);
-        renderDevices(devRes.devices || []);
-        renderVaults(vaultRes.vaults || [], (storageRes && storageRes.vaults) || {});
-        $("loginCard").classList.add("hidden");
-        $("dashboard").classList.remove("hidden");
-        $("headerActions").classList.remove("hidden");
-      } catch (err) {
-        sessionStorage.removeItem(TOKEN_KEY);
-        $("loginCard").classList.remove("hidden");
-        $("dashboard").classList.add("hidden");
-        $("headerActions").classList.add("hidden");
-        $("loginErr").textContent = "Authentication failed: " + err.message;
-      }
-    }
-
     function renderDevices(devices) {
       const wrap = $("deviceTableWrap");
       const activeCount = devices.filter((d) => !d.revoked).length;
       $("deviceCountMeta").textContent = `${activeCount} active / ${devices.length} total`;
 
       if (devices.length === 0) {
-        wrap.innerHTML = `<div class="empty-state">No devices registered via pairing code yet.</div>`;
+        wrap.innerHTML = `<div class="empty-state">No devices registered yet. Generate a pairing code above to add your first device.</div>`;
         return;
       }
 
@@ -602,9 +667,9 @@
           btn.className = "danger";
           btn.textContent = "Revoke";
           btn.onclick = async () => {
-            if (!confirm(`Revoke access for "${d.name}" (${d.id})? The device will immediately lose sync access.`)) return;
+            if (!confirm(`Revoke access for "${d.name}" (${d.id})?`)) return;
             try {
-              await apiFetch("/api/admin/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
+              await apiFetch("/api/me/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
               showToast(`Revoked device: ${d.name}`);
               await loadDashboard();
             } catch (e) {
@@ -621,31 +686,23 @@
       wrap.appendChild(table);
     }
 
-    function daysUntil(iso) {
-      if (!iso) return "-";
-      const ms = Date.parse(iso) - Date.now();
-      if (ms <= 0) return "due for purge";
-      const days = Math.ceil(ms / (24 * 60 * 60 * 1000));
-      return `${days}d remaining`;
-    }
-
     function renderVaults(allVaults, storageByVault) {
       const activeVaults = allVaults.filter((v) => v.status !== "disconnected");
       const archivedVaults = allVaults.filter((v) => v.status === "disconnected");
 
       const wrap = $("vaultTableWrap");
       if (activeVaults.length === 0) {
-        wrap.innerHTML = `<div class="empty-state">No active vaults registered on this server.</div>`;
+        wrap.innerHTML = `<div class="empty-state">No active vaults registered for your account yet.</div>`;
       } else {
         const table = document.createElement("table");
         table.innerHTML = `
           <thead>
             <tr>
               <th>Vault ID</th>
+              <th>Encryption</th>
               <th>Files</th>
               <th>Storage</th>
               <th>Revision</th>
-              <th>Last Device</th>
               <th>Updated</th>
               <th class="td-right">Action</th>
             </tr>
@@ -655,16 +712,19 @@
         const tbody = table.querySelector("tbody");
         for (const v of activeVaults) {
           const st = (storageByVault && storageByVault[v.vault_id]) || {};
+          const encBadge = v.encryption_mode === "aes-256-gcm"
+            ? `<span class="pill e2ee">E2EE</span>`
+            : `<span class="pill archived">Plain</span>`;
           const tr = document.createElement("tr");
           tr.innerHTML = `
             <td><strong>${escapeHtml(v.vault_id)}</strong></td>
+            <td>${encBadge}</td>
             <td class="mono">${v.file_count}</td>
             <td>
               <div class="mono"><strong>${formatBytes(st.total_disk_bytes || 0)}</strong></div>
-              <div class="muted mono">notes ${formatBytes(st.current_bytes || 0)} | blobs ${formatBytes(st.blobs_disk_bytes || 0)} | git ${formatBytes(st.git_mirror_bytes || 0)}</div>
+              <div class="muted mono">blobs ${formatBytes(st.blobs_disk_bytes || 0)}</div>
             </td>
             <td class="mono">rev ${v.latest_rev}</td>
-            <td class="mono muted">${escapeHtml(v.last_device_id || "-")}</td>
             <td class="muted">${escapeHtml(formatTime(v.updated_at))}</td>
             <td class="td-right"></td>
           `;
@@ -672,15 +732,10 @@
           discBtn.className = "danger";
           discBtn.textContent = "Disconnect Sync";
           discBtn.onclick = async () => {
-            if (!confirm(
-              `Disconnect sync for "${v.vault_id}"?\n\n` +
-              `- All connected devices will stop syncing this vault automatically.\n` +
-              `- Local notes on your devices will NOT be deleted.\n` +
-              `- Server Git history will be kept for 30 days (re-sync within 30 days to resume, or auto-purged after 30 days).`
-            )) return;
+            if (!confirm(`Disconnect sync for "${v.vault_id}"? Local notes on your devices will NOT be deleted.`)) return;
             try {
-              await apiFetch("/api/admin/vaults/" + encodeURIComponent(v.vault_id) + "/disconnect", { method: "POST" });
-              showToast(`Disconnected sync for "${v.vault_id}" (Git archive retained for 30 days)`);
+              await apiFetch("/api/me/vaults/" + encodeURIComponent(v.vault_id) + "/disconnect", { method: "POST" });
+              showToast(`Disconnected sync for "${v.vault_id}"`);
               await loadDashboard();
             } catch (e) {
               showToast("Disconnect failed: " + e.message);
@@ -708,7 +763,6 @@
           <tr>
             <th>Vault ID</th>
             <th>Status</th>
-            <th>Archive Size</th>
             <th>Disconnected</th>
             <th>Auto-Purge</th>
             <th class="td-right">Action</th>
@@ -718,24 +772,22 @@
       `;
       const archBody = archTable.querySelector("tbody");
       for (const v of archivedVaults) {
-        const st = (storageByVault && storageByVault[v.vault_id]) || {};
         const tr = document.createElement("tr");
         tr.innerHTML = `
           <td><strong>${escapeHtml(v.vault_id)}</strong></td>
           <td><span class="pill archived">Disconnected</span></td>
-          <td class="mono">${formatBytes(st.git_mirror_bytes || 0)}</td>
           <td class="muted">${escapeHtml(formatTime(v.disconnected_at))}</td>
           <td class="mono muted">${escapeHtml(daysUntil(v.purge_after))}</td>
           <td class="td-right"></td>
         `;
         const purgeBtn = document.createElement("button");
         purgeBtn.className = "danger";
-        purgeBtn.textContent = "Purge Archive Now";
+        purgeBtn.textContent = "Purge Now";
         purgeBtn.onclick = async () => {
-          if (!confirm(`Permanently delete the retained Git archive for "${v.vault_id}" immediately? Local device files are untouched.`)) return;
+          if (!confirm(`Permanently purge "${v.vault_id}" archive from the server?`)) return;
           try {
-            await apiFetch("/api/admin/vaults/" + encodeURIComponent(v.vault_id) + "/purge", { method: "DELETE" });
-            showToast(`Purged archive for "${v.vault_id}"`);
+            await apiFetch("/api/me/vaults/" + encodeURIComponent(v.vault_id) + "/purge", { method: "DELETE" });
+            showToast(`Purged "${v.vault_id}"`);
             await loadDashboard();
           } catch (e) {
             showToast("Purge failed: " + e.message);
@@ -746,6 +798,147 @@
       }
       archWrap.innerHTML = "";
       archWrap.appendChild(archTable);
+    }
+
+    function renderUsers(users, usageMap) {
+      const wrap = $("usersTableWrap");
+      if (!users || users.length === 0) {
+        wrap.innerHTML = `<div class="empty-state">No users configured.</div>`;
+        return;
+      }
+      const table = document.createElement("table");
+      table.innerHTML = `
+        <thead>
+          <tr>
+            <th>User</th>
+            <th>Role</th>
+            <th>Quota Usage</th>
+            <th>Status</th>
+            <th class="td-right">Action</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      `;
+      const tbody = table.querySelector("tbody");
+      const myID = currentProfile && currentProfile.user && currentProfile.user.id;
+      for (const u of users) {
+        const usg = (usageMap && usageMap[u.id]) || {};
+        const tr = document.createElement("tr");
+        const statusPill = u.status === "active"
+          ? `<span class="pill active">Active</span>`
+          : `<span class="pill revoked">Disabled</span>`;
+        tr.innerHTML = `
+          <td>
+            <div><strong>${escapeHtml(u.email)}</strong></div>
+            <div class="muted mono">${escapeHtml(u.id)}</div>
+          </td>
+          <td class="mono">${escapeHtml(u.role)}</td>
+          <td class="mono">${formatBytes(usg.blobs_bytes || 0)} / ${formatBytes(u.quota_bytes || 0)}</td>
+          <td>${statusPill}</td>
+          <td class="td-right"></td>
+        `;
+        const actions = tr.lastElementChild;
+        if (u.id !== myID && u.id !== "default") {
+          const toggleBtn = document.createElement("button");
+          toggleBtn.className = "sm";
+          toggleBtn.style.marginRight = "6px";
+          toggleBtn.textContent = u.status === "active" ? "Disable" : "Enable";
+          toggleBtn.onclick = async () => {
+            const nextStatus = u.status === "active" ? "disabled" : "active";
+            try {
+              await apiFetch("/api/admin/users/" + encodeURIComponent(u.id), {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ status: nextStatus })
+              });
+              showToast(`Updated ${u.email} -> ${nextStatus}`);
+              await loadDashboard();
+            } catch (e) {
+              showToast("Update failed: " + e.message);
+            }
+          };
+          actions.appendChild(toggleBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "danger";
+          delBtn.textContent = "Remove";
+          delBtn.onclick = async () => {
+            if (!confirm(`Remove user "${u.email}" and permanently delete their server vaults, devices, and blobs?`)) return;
+            try {
+              await apiFetch("/api/admin/users/" + encodeURIComponent(u.id), { method: "DELETE" });
+              showToast(`Removed user ${u.email}`);
+              await loadDashboard();
+            } catch (e) {
+              showToast("Remove failed: " + e.message);
+            }
+          };
+          actions.appendChild(delBtn);
+        } else {
+          actions.innerHTML = `<span class="muted">current</span>`;
+        }
+        tbody.appendChild(tr);
+      }
+      wrap.innerHTML = "";
+      wrap.appendChild(table);
+    }
+
+    async function loadDashboard() {
+      try {
+        const profile = await apiFetch("/api/me/profile");
+        currentProfile = profile;
+        const user = profile.user || {};
+        const isAdmin = user.role === "admin";
+
+        $("serverMeta").textContent =
+          `v${profile.server_version} | mode:${profile.auth_mode} | ${window.location.host}`;
+        $("userIdentityMeta").textContent = `${user.email || "admin"} (${user.role || "admin"})`;
+        $("e2eePolicyBadge").classList.toggle("hidden", !profile.require_e2ee);
+        $("logoutBtn").classList.toggle("hidden", profile.auth_mode === "cloudflare-access" && !getToken());
+
+        const [devRes, vaultRes, myStorage] = await Promise.all([
+          apiFetch("/api/me/devices"),
+          apiFetch("/api/me/vaults"),
+          apiFetch("/api/me/storage")
+        ]);
+
+        renderMyQuota(myStorage);
+        renderDevices(devRes.devices || []);
+        renderVaults(vaultRes.vaults || [], (myStorage && myStorage.vaults) || {});
+
+        if (isAdmin) {
+          $("adminSection").classList.remove("hidden");
+          const [hostStorage, usersRes] = await Promise.all([
+            apiFetch("/api/admin/storage"),
+            apiFetch("/api/admin/users")
+          ]);
+          renderHostStorage(hostStorage);
+          renderUsers(usersRes.users || [], usersRes.usage || {});
+        } else {
+          $("adminSection").classList.add("hidden");
+        }
+
+        $("loginCard").classList.add("hidden");
+        $("deniedCard").classList.add("hidden");
+        $("dashboard").classList.remove("hidden");
+        $("headerActions").classList.remove("hidden");
+      } catch (err) {
+        $("dashboard").classList.add("hidden");
+        $("headerActions").classList.add("hidden");
+        if (err.status === 403) {
+          $("loginCard").classList.add("hidden");
+          $("deniedMessage").textContent = err.message || "Your email is not on the server allowlist.";
+          $("deniedCard").classList.remove("hidden");
+          return;
+        }
+        sessionStorage.removeItem(TOKEN_KEY);
+        $("deniedCard").classList.add("hidden");
+        $("loginCard").classList.remove("hidden");
+        if (getToken() || err.message !== "invalid or missing token") {
+          $("loginErr").textContent = err.message === "cloudflare access authentication required"
+            ? "Sign in via Cloudflare Access (or enter master token if enabled)."
+            : ("Sign in required: " + err.message);
+        }
+      }
     }
 
     function startCountdown(expiresAtIso, ttlSeconds) {
@@ -795,7 +988,7 @@
       btn.disabled = true;
       try {
         const label = $("deviceLabelInput").value.trim();
-        const res = await apiFetch("/api/admin/pairing-codes", {
+        const res = await apiFetch("/api/me/pairing-codes", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ label, server_url: window.location.origin })
@@ -816,32 +1009,18 @@
 
     $("copyJoinUrlBtn").onclick = async () => {
       if (!currentPairing) return;
-      try {
-        await navigator.clipboard.writeText(currentPairing.join_url);
-        showToast("Copied join URL");
-      } catch {
-        showToast("Copy join URL manually from the box below");
-      }
+      try { await navigator.clipboard.writeText(currentPairing.join_url); showToast("Copied join URL"); }
+      catch { showToast("Copy join URL manually from the box below"); }
     };
-
     $("copyCodeBtn").onclick = async () => {
       if (!currentPairing) return;
-      try {
-        await navigator.clipboard.writeText(currentPairing.code);
-        showToast("Copied code: " + currentPairing.code);
-      } catch {
-        showToast("Code: " + currentPairing.code);
-      }
+      try { await navigator.clipboard.writeText(currentPairing.code); showToast("Copied code: " + currentPairing.code); }
+      catch { showToast("Code: " + currentPairing.code); }
     };
-
     $("copyQrPayloadBtn").onclick = async () => {
       if (!currentPairing) return;
-      try {
-        await navigator.clipboard.writeText(currentPairing.qr_payload);
-        showToast("Copied pairing ticket string");
-      } catch {
-        showToast("Unable to access clipboard");
-      }
+      try { await navigator.clipboard.writeText(currentPairing.qr_payload); showToast("Copied pairing ticket string"); }
+      catch { showToast("Unable to access clipboard"); }
     };
 
     $("gcBtn").onclick = async () => {
@@ -855,9 +1034,32 @@
       }
     };
 
-    if (getToken()) {
-      loadDashboard();
-    }
+    $("addUserBtn").onclick = async () => {
+      const email = $("newUserEmail").value.trim();
+      const display_name = $("newUserName").value.trim();
+      const role = $("newUserRole").value;
+      const quota_mb = parseInt($("newUserQuotaMB").value, 10) || 3072;
+      if (!email) {
+        showToast("Enter a valid email address");
+        return;
+      }
+      try {
+        await apiFetch("/api/admin/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, display_name, role, quota_mb })
+        });
+        $("newUserEmail").value = "";
+        $("newUserName").value = "";
+        showToast(`Added user ${email}`);
+        await loadDashboard();
+      } catch (e) {
+        showToast("Add user failed: " + e.message);
+      }
+    };
+
+    // Auto-detect Cloudflare Access session or existing sessionStorage token on load
+    loadDashboard();
   </script>
 </body>
 </html>

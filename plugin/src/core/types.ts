@@ -7,13 +7,18 @@ export interface RemoteFileEntry {
   mtime_ms: number;
   deleted: boolean;
   encryption: EncryptionMode;
+  enc_meta?: string;
   is_text: boolean;
   updated_rev: number;
 }
 
 export interface RemoteManifest {
+  owner_user_id?: string;
   vault: string;
   vault_uid?: string;
+  encryption_mode?: EncryptionMode;
+  kdf_salt?: string;
+  key_check?: string;
   rev: number;
   updated_at: string;
   files: RemoteFileEntry[];
@@ -26,6 +31,7 @@ export interface CommitChange {
   size?: number;
   mtime_ms: number;
   encryption?: EncryptionMode;
+  enc_meta?: string;
   is_text: boolean;
 }
 
@@ -49,16 +55,30 @@ export interface PingResponse {
   version: string;
   server_time: string;
   git_mirror_enabled: boolean;
+  require_e2ee?: boolean;
+  auth_mode?: string;
+  user_email?: string;
 }
 
 export interface VaultSummary {
+  owner_user_id?: string;
+  owner_email?: string;
   vault_id: string;
   vault_uid?: string;
   status?: "active" | "disconnected";
+  encryption_mode?: EncryptionMode;
+  kdf_salt?: string;
+  key_check?: string;
   latest_rev: number;
   file_count: number;
   last_device_id: string;
   updated_at: string;
+}
+
+export interface RegisterVaultOptions {
+  encryption_mode?: EncryptionMode;
+  kdf_salt?: string;
+  key_check?: string;
 }
 
 export interface RegisterVaultResponse {
@@ -68,11 +88,13 @@ export interface RegisterVaultResponse {
 
 export interface VaultListResponse {
   vaults: VaultSummary[];
+  require_e2ee?: boolean;
 }
 
 export interface ClaimPairingResponse {
   device: {
     id: string;
+    owner_user_id?: string;
     name: string;
     platform: string;
     created_at: string;
@@ -81,6 +103,7 @@ export interface ClaimPairingResponse {
   };
   auth_token: string;
   server_version: string;
+  require_e2ee?: boolean;
 }
 
 export interface GCReport {
@@ -98,6 +121,7 @@ export interface FileHistoryEntry {
   size: number;
   mtime_ms: number;
   encryption: EncryptionMode;
+  enc_meta?: string;
   is_text: boolean;
   device_id: string;
   message: string;
@@ -142,6 +166,7 @@ export interface PluginSettings {
   vaultId: string;
   deviceId: string;
   encryptionMode: EncryptionMode;
+  encryptionPassphrase: string;
   syncNonTextFiles: boolean;
   maxNonTextMB: number;
   syncObsidianConfig: boolean;

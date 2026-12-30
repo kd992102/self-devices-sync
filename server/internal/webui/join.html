@@ -290,14 +290,12 @@
 
           <div id="paneMobile" class="hidden">
             <ol>
-              <li>Install <strong>Self Devices Sync</strong> in Obsidian via <strong>BRAT</strong>, or download the three plugin files below into <code>.obsidian/plugins/self-devices-sync/</code> inside your vault.</li>
+              <li>Install <strong>Self Devices Sync</strong> in Obsidian via <strong>BRAT</strong> (<code>kd992102/self-devices-sync</code>) or download the latest release assets from GitHub into <code>.obsidian/plugins/self-devices-sync/</code> inside your vault.</li>
               <li>Enable <strong>Self Devices Sync</strong> under <em>Settings &gt; Community plugins</em>.</li>
               <li>Return to this page and tap <strong>Open in Obsidian and Register Device</strong> above.</li>
             </ol>
             <div class="row">
-              <a class="btn sm" href="/plugin/main.js" download="main.js">Download main.js</a>
-              <a class="btn sm" href="/plugin/manifest.json" download="manifest.json">Download manifest.json</a>
-              <a class="btn sm" href="/plugin/styles.css" download="styles.css">Download styles.css</a>
+              <a class="btn sm" href="https://github.com/kd992102/self-devices-sync/releases/latest" target="_blank" rel="noopener noreferrer">Download from GitHub Releases</a>
             </div>
           </div>
         </div>
@@ -357,10 +355,11 @@
       if (rawT) {
         try {
           const parsed = JSON.parse(decodeBase64Url(rawT));
-          if (parsed && parsed.v === 1 && parsed.code && String(parsed.code).length === 6) {
+          const codeStr = parsed && parsed.code ? String(parsed.code).trim() : "";
+          if (parsed && parsed.v === 1 && (codeStr.length === 6 || codeStr.length === 8)) {
             ticket = {
               url: (parsed.url || window.location.origin).replace(/\/+$/, ""),
-              code: String(parsed.code)
+              code: codeStr
             };
             ticketStr = "sdspair://v1/" + rawT;
           }
@@ -373,7 +372,9 @@
       }
 
       $("validContent").classList.remove("hidden");
-      $("codeDisplay").textContent = ticket.code.slice(0, 3) + " " + ticket.code.slice(3);
+      $("codeDisplay").textContent = ticket.code.length === 8
+        ? (ticket.code.slice(0, 4) + "-" + ticket.code.slice(4))
+        : (ticket.code.slice(0, 3) + " " + ticket.code.slice(3));
       $("obsidianDeepLink").href = `obsidian://self-devices-sync-pair?ticket=${encodeURIComponent(ticketStr)}`;
 
       $("copyCodeBtn").onclick = async () => {

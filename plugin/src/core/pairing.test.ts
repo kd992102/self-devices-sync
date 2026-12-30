@@ -60,5 +60,19 @@ describe("Pairing code & vault name sanitization", () => {
     });
     expect(normalizeSixDigitCode("482-915")).toBe("482915");
     expect(() => decodePairTicket("wrong://123")).toThrow();
+
+    // Also supports high-entropy 8-character alphanumeric codes (Cloudflare Access multi-user mode)
+    const json8 = JSON.stringify({
+      v: 1,
+      url: "https://sync.example.com/",
+      code: "ABCD-EF23"
+    });
+    const b648 = btoa(json8).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const ticket8 = decodePairTicket(PAIR_TICKET_PREFIX + b648);
+    expect(ticket8).toEqual({
+      v: 1,
+      url: "https://sync.example.com",
+      code: "ABCDEF23"
+    });
   });
 });

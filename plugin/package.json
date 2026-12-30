@@ -1,6 +1,6 @@
 {
   "name": "self-devices-sync",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Self-hosted cross-device differential sync and Git-mirrored backup plugin",
   "main": "main.js",
   "scripts": {
@@ -14,5 +14,9 @@
     "obsidian": "^1.7.7",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/hashes": "^2.5.1"
   }
 }

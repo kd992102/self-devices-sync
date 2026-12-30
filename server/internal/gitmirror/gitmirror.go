@@ -68,14 +68,18 @@ func (m *Mirror) OnCommit(event syncsvc.CommitEvent) {
 	}
 }
 
-func (m *Mirror) OnDeleteVault(vaultID string) {
-	target, err := safeJoin(m.cfg.RootDir, vaultID)
+func (m *Mirror) OnDeleteVault(ownerUserID, vaultID string) {
+	rel := vaultID
+	if ownerUserID != "" && ownerUserID != blobstore.DefaultOwnerID {
+		rel = filepath.Join("users", ownerUserID, vaultID)
+	}
+	target, err := safeJoin(m.cfg.RootDir, rel)
 	if err != nil {
-		log.Printf("[gitmirror] warning: unsafe vault delete path %q: %v", vaultID, err)
+		log.Printf("[gitmirror] warning: unsafe vault delete path %q: %v", rel, err)
 		return
 	}
 	if err := os.RemoveAll(target); err != nil {
-		log.Printf("[gitmirror] warning: failed to remove mirror dir for vault=%s: %v", vaultID, err)
+		log.Printf("[gitmirror] warning: failed to remove mirror dir for vault=%s: %v", rel, err)
 	}
 }
 
@@ -96,8 +100,11 @@ func (m *Mirror) worker() {
 	}
 }
 
-func (m *Mirror) repoDir(vaultID string) string {
-	return filepath.Join(m.cfg.RootDir, vaultID)
+func (m *Mirror) repoDir(ownerUserID, vaultID string) string {
+	if ownerUserID == "" || ownerUserID == blobstore.DefaultOwnerID {
+		return filepath.Join(m.cfg.RootDir, vaultID)
+	}
+	return filepath.Join(m.cfg.RootDir, "users", ownerUserID, vaultID)
 }
 
 func (m *Mirror) runGit(ctx context.Context, dir string, args ...string) (string, error) {
@@ -164,7 +171,7 @@ func (m *Mirror) processEvent(ev syncsvc.CommitEvent) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	dir := m.repoDir(ev.VaultID)
+	dir := m.repoDir(ev.OwnerUserID, ev.VaultID)
 	if err := m.ensureRepo(ctx, dir); err != nil {
 		return err
 	}
@@ -187,7 +194,7 @@ func (m *Mirror) processEvent(ev syncsvc.CommitEvent) error {
 			if !ch.IsText || (ch.Encryption != "" && ch.Encryption != "none") {
 				continue
 			}
-			content, err := m.blobs.ReadAll(ch.Hash)
+			content, err := m.blobs.ReadAllForUser(ev.OwnerUserID, ch.Hash)
 			if err != nil {
 				return fmt.Errorf("read blob %s for %q: %w", ch.Hash, ch.Path, err)
 			}

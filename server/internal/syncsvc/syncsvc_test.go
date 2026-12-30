@@ -23,8 +23,8 @@ func (s *spyHook) OnCommit(ev CommitEvent) {
 	s.events = append(s.events, ev)
 }
 
-func (s *spyHook) OnDeleteVault(vaultID string) {
-	s.deleted = append(s.deleted, vaultID)
+func (s *spyHook) OnDeleteVault(ownerUserID, vaultID string) {
+	s.deleted = append(s.deleted, ownerUserID+":"+vaultID)
 }
 
 func TestSyncServiceValidationAndHook(t *testing.T) {
@@ -124,7 +124,106 @@ func TestSyncServiceValidationAndHook(t *testing.T) {
 	if err != nil || purged != 1 {
 		t.Fatalf("expected 1 purged expired vault, got purged=%d err=%v", purged, err)
 	}
-	if len(hook.deleted) != 1 || hook.deleted[0] != "default" {
+	if len(hook.deleted) != 1 || hook.deleted[0] != "default:default" {
 		t.Fatalf("expected OnDeleteVault hook on purge, got %+v", hook.deleted)
+	}
+}
+
+func TestMultiTenantIsolationQuotaAndRequireE2EE(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	defer ms.Close()
+
+	svc := New(bs, ms, nil)
+
+	alice, err := svc.CreateUser(ctx, "alice@example.com", "Alice", "member", 256)
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := svc.CreateUser(ctx, "bob@example.com", "Bob", "member", 1024*1024)
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+
+	// Both Alice and Bob can register a vault with the same name "Notes" independently
+	if _, _, err := svc.RegisterVaultForUser(ctx, alice.ID, "Notes", metastore.RegisterVaultOptions{}); err != nil {
+		t.Fatalf("RegisterVault alice: %v", err)
+	}
+	if _, _, err := svc.RegisterVaultForUser(ctx, bob.ID, "Notes", metastore.RegisterVaultOptions{}); err != nil {
+		t.Fatalf("RegisterVault bob: %v", err)
+	}
+
+	// Upload blob for Bob; Alice must NOT see it (no cross-tenant existence oracle!)
+	payload := []byte("bob secret note content")
+	sum := sha256.Sum256(payload)
+	hash := hex.EncodeToString(sum[:])
+
+	if _, _, err := svc.PutBlobForUser(ctx, bob.ID, hash, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("PutBlob bob: %v", err)
+	}
+	missingForAlice, err := svc.FindMissingBlobsForUser(alice.ID, []string{hash})
+	if err != nil || len(missingForAlice) != 1 {
+		t.Fatalf("alice must not see bob's blob: missing=%v err=%v", missingForAlice, err)
+	}
+	if _, err := svc.OpenBlobForUser(alice.ID, hash); !errors.Is(err, blobstore.ErrNotFound) {
+		t.Fatalf("alice must not read bob's blob: got %v", err)
+	}
+
+	// Commit Bob's vault; Alice's "Notes" vault remains at rev 0
+	if _, err := svc.Commit(ctx, metastore.CommitInput{
+		OwnerUserID: bob.ID,
+		VaultID:     "Notes",
+		BaseRev:     0,
+		DeviceID:    "bob-dev",
+		Changes:     []metastore.Change{{Path: "secret.md", Op: "upsert", Hash: hash, Size: int64(len(payload)), IsText: true}},
+	}); err != nil {
+		t.Fatalf("Commit bob: %v", err)
+	}
+	aliceManifest, err := svc.GetManifestForUser(ctx, alice.ID, "Notes")
+	if err != nil || aliceManifest.Rev != 0 || len(aliceManifest.Files) != 0 {
+		t.Fatalf("alice manifest should be isolated: %+v err=%v", aliceManifest, err)
+	}
+
+	// Quota enforcement: Alice has 256-byte quota; incompressible random-like payload > 256 bytes gzipped must fail
+	big := make([]byte, 1024)
+	for i := range big {
+		big[i] = byte((i*73 + 19) ^ (i >> 2))
+	}
+	bigSum := sha256.Sum256(big)
+	bigHash := hex.EncodeToString(bigSum[:])
+	if _, _, err := svc.PutBlobForUser(ctx, alice.ID, bigHash, bytes.NewReader(big)); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded for alice, got %v", err)
+	}
+
+	// REQUIRE_E2EE policy enforcement
+	svc.SetRequireE2EE(true)
+	if _, _, err := svc.RegisterVaultForUser(ctx, bob.ID, "PlainVault", metastore.RegisterVaultOptions{EncryptionMode: "none"}); !errors.Is(err, ErrEncryptionRequired) {
+		t.Fatalf("expected ErrEncryptionRequired for plain vault, got %v", err)
+	}
+	encVault, _, err := svc.RegisterVaultForUser(ctx, bob.ID, "EncryptedVault", metastore.RegisterVaultOptions{
+		EncryptionMode: "aes-256-gcm",
+		KDFSalt:        "c2FsdDEyMzQ1Njc4OTAxMjM0NTY=",
+		KeyCheck:       "abcdef0123456789",
+	})
+	if err != nil || encVault.EncryptionMode != "aes-256-gcm" {
+		t.Fatalf("expected encrypted vault registration to succeed: %+v err=%v", encVault, err)
+	}
+	if _, err := svc.Commit(ctx, metastore.CommitInput{
+		OwnerUserID: bob.ID,
+		VaultID:     "EncryptedVault",
+		BaseRev:     0,
+		DeviceID:    "bob-dev",
+		Changes:     []metastore.Change{{Path: "plain.md", Op: "upsert", Hash: hash, Size: int64(len(payload)), Encryption: "none", IsText: true}},
+	}); !errors.Is(err, ErrEncryptionRequired) {
+		t.Fatalf("expected ErrEncryptionRequired on unencrypted upsert, got %v", err)
 	}
 }

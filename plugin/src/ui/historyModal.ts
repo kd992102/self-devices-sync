@@ -1,5 +1,4 @@
 import { App, Modal, Notice } from "obsidian";
-import { createBlobCodec } from "../core/codec";
 import { FileHistoryEntry } from "../core/types";
 import type SelfHostedSyncPlugin from "../main";
 
@@ -26,8 +25,7 @@ export class FileHistoryModal extends Modal {
     previewEl.style.display = "none";
 
     try {
-      const client = this.plugin.engine.buildClient();
-      const res = await client.getFileHistory(this.filePath, 30);
+      const res = await this.plugin.engine.getFileHistoryForPath(this.filePath, 30);
       if (!res.entries || res.entries.length === 0) {
         statusEl.setText("No version history found on server for this file.");
         return;
@@ -45,8 +43,9 @@ export class FileHistoryModal extends Modal {
   private renderEntry(listEl: HTMLElement, previewEl: HTMLElement, entry: FileHistoryEntry): void {
     const row = listEl.createDiv({ cls: "self-sync-history-item" });
     const info = row.createDiv();
+    const encLabel = entry.encryption === "aes-256-gcm" ? " | E2EE" : "";
     info.createEl("strong", {
-      text: `Rev ${entry.rev} — ${entry.op === "delete" ? "Deleted" : `${entry.size} bytes`}`
+      text: `Rev ${entry.rev} — ${entry.op === "delete" ? "Deleted" : `${entry.size} bytes${encLabel}`}`
     });
     info.createDiv({
       cls: "self-sync-history-meta",
@@ -55,14 +54,11 @@ export class FileHistoryModal extends Modal {
 
     const actions = row.createDiv({ cls: "self-sync-history-actions" });
     if (entry.op === "upsert" && entry.hash) {
-      if (entry.is_text) {
+      if (entry.is_text || entry.encryption === "aes-256-gcm") {
         const previewBtn = actions.createEl("button", { text: "Preview" });
         previewBtn.addEventListener("click", async () => {
           try {
-            const client = this.plugin.engine.buildClient();
-            const codec = createBlobCodec(this.plugin.data.settings.encryptionMode);
-            const raw = await client.downloadBlob(entry.hash);
-            const plain = await codec.decode(raw, entry.encryption);
+            const plain = await this.plugin.engine.downloadAndDecryptBlob(entry.hash, entry.encryption);
             previewEl.setText(new TextDecoder("utf-8").decode(plain));
             previewEl.style.display = "block";
           } catch (err) {

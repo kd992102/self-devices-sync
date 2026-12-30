@@ -5,6 +5,7 @@ import {
   FileHistoryResponse,
   GCReport,
   PingResponse,
+  RegisterVaultOptions,
   RegisterVaultResponse,
   RemoteManifest,
   VaultListResponse,
@@ -48,6 +49,13 @@ export class VaultDisconnectedError extends Error {
   }
 }
 
+export class QuotaExceededError extends Error {
+  constructor(message = "User storage quota exceeded on server") {
+    super(message);
+    this.name = "QuotaExceededError";
+  }
+}
+
 export class SyncApiClient {
   private readonly baseUrl: string;
 
@@ -84,6 +92,11 @@ export class SyncApiClient {
   }
 
   async listVaults(): Promise<VaultSummary[]> {
+    const res = await this.listVaultsWithPolicy();
+    return res.vaults;
+  }
+
+  async listVaultsWithPolicy(): Promise<{ vaults: VaultSummary[]; requireE2EE: boolean }> {
     const res = await this.transport({
       url: `${this.baseUrl}/api/vaults`,
       method: "GET",
@@ -93,16 +106,22 @@ export class SyncApiClient {
       throw new Error(`List vaults failed (HTTP ${res.status}): ${res.text}`);
     }
     const data = res.json as VaultListResponse;
-    return data.vaults ?? [];
+    return {
+      vaults: data.vaults ?? [],
+      requireE2EE: Boolean(data.require_e2ee)
+    };
   }
 
-  async registerVault(vaultId: string): Promise<RegisterVaultResponse> {
+  async registerVault(vaultId: string, opts?: RegisterVaultOptions): Promise<RegisterVaultResponse> {
     const res = await this.transport({
       url: `${this.baseUrl}/api/vaults`,
       method: "POST",
       headers: this.authHeaders(),
       contentType: "application/json",
-      body: JSON.stringify({ vault_id: vaultId })
+      body: JSON.stringify({
+        vault_id: vaultId,
+        ...(opts ?? {})
+      })
     });
     if (res.status !== 200) {
       throw new Error(`Register vault failed (HTTP ${res.status}): ${res.text}`);
@@ -174,6 +193,11 @@ export class SyncApiClient {
       contentType: "application/octet-stream",
       body: copy.buffer
     });
+    if (res.status === 507) {
+      throw new QuotaExceededError(
+        "Storage quota exceeded on server. Disconnect unused vaults or ask the administrator to increase your quota."
+      );
+    }
     if (res.status !== 200) {
       throw new Error(`Upload blob ${hash.slice(0, 8)} failed (HTTP ${res.status}): ${res.text}`);
     }

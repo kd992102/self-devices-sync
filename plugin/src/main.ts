@@ -1,6 +1,6 @@
 import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
 import { claimPairingCode, VaultDisconnectedError } from "./core/client";
-import { decodePairTicket, normalizeSixDigitCode, PAIR_TICKET_PREFIX } from "./core/pairing";
+import { decodePairTicket, isValidPairingCode, normalizePairingCode, PAIR_TICKET_PREFIX } from "./core/pairing";
 import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
 import { createObsidianTransport, ObsidianSyncEngine } from "./obsidian/syncEngine";
 import { FileHistoryModal } from "./ui/historyModal";
@@ -26,6 +26,7 @@ const DEFAULT_SETTINGS: PluginSettings = {
   vaultId: "",
   deviceId: "",
   encryptionMode: "none",
+  encryptionPassphrase: "",
   syncNonTextFiles: false,
   maxNonTextMB: 20,
   syncObsidianConfig: false,
@@ -156,11 +157,11 @@ export default class SelfHostedSyncPlugin extends Plugin {
         code = decoded.code;
       } else if (params.url && params.code) {
         targetUrl = params.url.trim().replace(/\/+$/, "");
-        code = normalizeSixDigitCode(params.code);
+        code = normalizePairingCode(params.code);
       }
 
-      if (!targetUrl || code.length !== 6) {
-        new Notice("Invalid pairing link or missing 6-digit code.", 6000);
+      if (!targetUrl || !isValidPairingCode(code)) {
+        new Notice("Invalid pairing link or missing pairing code.", 6000);
         return;
       }
 
@@ -186,6 +187,9 @@ export default class SelfHostedSyncPlugin extends Plugin {
       this.data.settings.serverUrl = targetUrl;
       this.data.settings.authToken = claimed.auth_token;
       this.data.settings.deviceId = claimed.device.id;
+      if (claimed.require_e2ee) {
+        this.data.settings.encryptionMode = "aes-256-gcm";
+      }
       await this.savePluginData();
 
       new Notice(`Device registered (${claimed.device.name}). Select a vault in Settings to start syncing.`, 7000);

@@ -1,21 +1,24 @@
 import { App, Notice, Platform, PluginSettingTab, Setting } from "obsidian";
 import { claimPairingCode } from "../core/client";
+import { createNewVaultCryptoParams } from "../core/crypto";
 import {
   buildPairingPayload,
   decodePairingCode,
   decodePairTicket,
   encodePairingCode,
-  normalizeSixDigitCode,
+  isValidPairingCode,
+  normalizePairingCode,
   PAIR_TICKET_PREFIX,
   sanitizeVaultName
 } from "../core/pairing";
-import { VaultSummary } from "../core/types";
+import { EncryptionMode, VaultSummary } from "../core/types";
 import type SelfHostedSyncPlugin from "../main";
 import { createObsidianTransport } from "../obsidian/syncEngine";
 import { ConfirmMergeModal } from "./confirmModal";
 
 export class SelfSyncSettingTab extends PluginSettingTab {
   private remoteVaults: VaultSummary[] = [];
+  private serverRequiresE2EE = false;
   private loadingVaults = false;
   private loadError = "";
   private exportedCode = "";
@@ -37,7 +40,13 @@ export class SelfSyncSettingTab extends PluginSettingTab {
     this.loadError = "";
     try {
       const client = this.plugin.engine.buildClient();
-      this.remoteVaults = await client.listVaults();
+      const res = await client.listVaultsWithPolicy();
+      this.remoteVaults = res.vaults;
+      this.serverRequiresE2EE = res.requireE2EE;
+      if (res.requireE2EE && s.encryptionMode !== "aes-256-gcm") {
+        s.encryptionMode = "aes-256-gcm";
+        await this.plugin.savePluginData();
+      }
     } catch (err) {
       this.loadError = err instanceof Error ? err.message : String(err);
       if (!silent) {
@@ -144,6 +153,9 @@ export class SelfSyncSettingTab extends PluginSettingTab {
         const info = row.createDiv();
         const titleRow = info.createDiv({ cls: "self-sync-vault-title" });
         titleRow.createEl("strong", { text: v.vault_id });
+        if (v.encryption_mode === "aes-256-gcm") {
+          titleRow.createSpan({ cls: "self-sync-badge is-subtle", text: "E2EE" });
+        }
         if (isCurrent) {
           titleRow.createSpan({ cls: "self-sync-badge", text: "Connected" });
         } else if (isNameMatch) {
@@ -214,14 +226,33 @@ export class SelfSyncSettingTab extends PluginSettingTab {
 
       const localExistsOnServer = this.remoteVaults.some((v) => v.vault_id === localVaultName);
       if (!localExistsOnServer) {
+        const useE2EE = this.serverRequiresE2EE || s.encryptionMode === "aes-256-gcm";
         new Setting(containerEl)
           .setName(`Register local vault "${localVaultName}"`)
-          .setDesc("Register this vault on the server using its local folder name (re-registering within 30 days of disconnect resumes its Git history).")
+          .setDesc(
+            useE2EE
+              ? "Registers this vault with zero-knowledge AES-256-GCM encryption (filenames + content encrypted locally). Set your Encryption Passphrase below first."
+              : "Register this vault on the server using its local folder name (re-registering within 30 days of disconnect resumes its Git history)."
+          )
           .addButton((btn) =>
             btn.setButtonText(`Add "${localVaultName}" and Upload`).setCta().onClick(async () => {
               try {
                 btn.disabled = true;
-                const reg = await this.plugin.engine.buildClient().registerVault(localVaultName);
+                let regOpts = undefined;
+                if (useE2EE) {
+                  if (!s.encryptionPassphrase || s.encryptionPassphrase.length < 8) {
+                    btn.disabled = false;
+                    new Notice("Set an Encryption Passphrase (at least 8 characters) under Zero-Knowledge Encryption below first.", 6000);
+                    return;
+                  }
+                  const params = createNewVaultCryptoParams(s.encryptionPassphrase);
+                  regOpts = {
+                    encryption_mode: params.encryption_mode,
+                    kdf_salt: params.kdf_salt,
+                    key_check: params.key_check
+                  };
+                }
+                const reg = await this.plugin.engine.buildClient().registerVault(localVaultName, regOpts);
                 if (reg.resumed_git_archive) {
                   new Notice(`Resumed retained Git history for "${localVaultName}". Uploading current notes...`);
                 }
@@ -234,6 +265,49 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           );
       }
     }
+
+    // =========================================================================
+    // 1b. Zero-Knowledge End-to-End Encryption (E2EE)
+    // =========================================================================
+    containerEl.createEl("h3", { text: "Zero-Knowledge Encryption (E2EE)" });
+
+    new Setting(containerEl)
+      .setName("Encryption mode for new vaults")
+      .setDesc(
+        this.serverRequiresE2EE
+          ? "Enforced by server policy (REQUIRE_E2EE=true): both file contents and filenames are encrypted locally with AES-256-GCM before upload."
+          : "Choose aes-256-gcm to encrypt both file contents and filenames on your device before upload (server never sees plaintext)."
+      )
+      .addDropdown((dd) => {
+        if (!this.serverRequiresE2EE) {
+          dd.addOption("none", "none (transport encryption only)");
+        }
+        dd.addOption("aes-256-gcm", "aes-256-gcm (zero-knowledge E2EE)");
+        dd.setValue(this.serverRequiresE2EE ? "aes-256-gcm" : s.encryptionMode);
+        dd.setDisabled(this.serverRequiresE2EE);
+        dd.onChange(async (val) => {
+          s.encryptionMode = val as EncryptionMode;
+          await this.plugin.savePluginData();
+          this.display();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Encryption passphrase")
+      .setDesc(
+        "Stays strictly on your devices (never sent to the server). Use the same passphrase on all your devices for an E2EE vault. Warning: lost passphrases cannot be recovered."
+      )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("Minimum 8 characters")
+          .setValue(s.encryptionPassphrase)
+          .onChange(async (val) => {
+            s.encryptionPassphrase = val;
+            this.plugin.engine.clearCryptoCache();
+            await this.plugin.savePluginData();
+          });
+      });
 
     // =========================================================================
     // 2. Device Registration (6-Digit Code / Pairing Ticket)
@@ -252,12 +326,12 @@ export class SelfSyncSettingTab extends PluginSettingTab {
 
     let qrOrCodeInput = "";
     new Setting(containerEl)
-      .setName("Register with 6-digit code or pairing ticket")
+      .setName("Register with pairing code or ticket")
       .setDesc(
-        "Generate a code in the server Web Console. Paste a ticket (sdspair://v1/...) to auto-fill Server URL, or enter the 6-digit code directly if Server URL is already set."
+        "Generate a code in the server Web Console (6-digit or 8-character). Paste a ticket (sdspair://v1/...) to auto-fill Server URL, or enter the code directly if Server URL is already set."
       )
       .addText((text) => {
-        text.setPlaceholder("482915 or sdspair://v1/...");
+        text.setPlaceholder("482915, ABCD-EFGH, or sdspair://v1/...");
         text.onChange((val) => {
           qrOrCodeInput = val;
         });
@@ -267,7 +341,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           try {
             const raw = qrOrCodeInput.trim();
             if (!raw) {
-              new Notice("Enter a 6-digit code or paste an sdspair://v1/... ticket.");
+              new Notice("Enter a pairing code or paste an sdspair://v1/... ticket.");
               return;
             }
             let targetUrl = s.serverUrl.trim();
@@ -277,13 +351,13 @@ export class SelfSyncSettingTab extends PluginSettingTab {
               targetUrl = ticket.url;
               code = ticket.code;
             } else {
-              code = normalizeSixDigitCode(raw);
-              if (code.length !== 6) {
-                new Notice("Enter a valid 6-digit pairing code or sdspair://v1/... ticket.", 5000);
+              code = normalizePairingCode(raw);
+              if (!isValidPairingCode(code)) {
+                new Notice("Enter a valid 6-digit or 8-character pairing code, or an sdspair://v1/... ticket.", 5000);
                 return;
               }
               if (!targetUrl) {
-                new Notice("Set Server URL below before registering with a 6-digit code.", 5000);
+                new Notice("Set Server URL below before registering with a pairing code.", 5000);
                 return;
               }
             }
@@ -299,6 +373,9 @@ export class SelfSyncSettingTab extends PluginSettingTab {
             s.serverUrl = targetUrl;
             s.authToken = claimed.auth_token;
             s.deviceId = claimed.device.id;
+            if (claimed.require_e2ee) {
+              s.encryptionMode = "aes-256-gcm";
+            }
             await this.plugin.savePluginData();
 
             await this.fetchRemoteVaults(false);
@@ -547,15 +624,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
         })
       );
 
-    new Setting(containerEl)
-      .setName("Encryption mode")
-      .setDesc("v1 uses transport encryption (Tailscale WireGuard / TLS). Protocol reserves aes-256-gcm for client-side E2EE.")
-      .addDropdown((dd) =>
-        dd
-          .addOption("none", "none (transport encryption)")
-          .setValue(s.encryptionMode)
-          .setDisabled(true)
-      );
+    // Encryption mode is configured in the Zero-Knowledge Encryption section above.
 
     const diagLines: string[] = [
       `Base rev: ${this.plugin.data.state.baseRev}`,
