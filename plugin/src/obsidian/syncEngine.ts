@@ -7,12 +7,15 @@ import {
   SyncApiClient,
   VaultDisconnectedError
 } from "../core/client";
-import { createBlobCodec } from "../core/codec";
+import { PlainBlobCodec } from "../core/codec";
+import { VaultCryptoSession, WrongPassphraseError } from "../core/crypto";
 import { evaluateSyncFilter, normalizePath } from "../core/filter";
 import { planSync } from "../core/planner";
 import {
   BaseFileRecord,
   CommitChange,
+  EncryptionMode,
+  FileHistoryResponse,
   LocalFileSnapshot,
   PluginSettings,
   RemoteFileEntry,
@@ -65,6 +68,7 @@ export class ObsidianSyncEngine {
   private applyingRemote = false;
   private recentlyApplied = new Map<string, number>();
   private localDirty = true;
+  private cryptoCache: { cacheKey: string; session: VaultCryptoSession } | null = null;
 
   public lastSummary: SyncRunSummary | null = null;
   public lastError = "";
@@ -83,6 +87,32 @@ export class ObsidianSyncEngine {
 
   markLocalDirty(): void {
     this.localDirty = true;
+  }
+
+  clearCryptoCache(): void {
+    this.cryptoCache = null;
+  }
+
+  private unlockVaultSession(kdfSalt: string, keyCheck: string): VaultCryptoSession {
+    const passphrase = this.getSettings().encryptionPassphrase;
+    if (!passphrase) {
+      throw new WrongPassphraseError(
+        "This vault is end-to-end encrypted. Enter your encryption passphrase in Self Devices Sync settings."
+      );
+    }
+    if (!kdfSalt || !keyCheck) {
+      throw new Error("Encrypted vault is missing kdf_salt or key_check metadata from server.");
+    }
+    const cacheKey = `${kdfSalt}::${passphrase}`;
+    let session: VaultCryptoSession;
+    if (this.cryptoCache && this.cryptoCache.cacheKey === cacheKey) {
+      session = this.cryptoCache.session;
+    } else {
+      session = new VaultCryptoSession(passphrase, kdfSalt);
+      this.cryptoCache = { cacheKey, session };
+    }
+    session.assertKeyCheck(keyCheck);
+    return session;
   }
 
   shouldIgnoreVaultEvent(rawPath: string): boolean {
@@ -176,24 +206,36 @@ export class ObsidianSyncEngine {
     }
   }
 
+  private async readPlainBytes(path: string, plainCache: Map<string, Uint8Array>): Promise<Uint8Array> {
+    const cached = plainCache.get(path);
+    if (cached) return cached;
+    const existing = this.app.vault.getAbstractFileByPath(path);
+    const buf = existing instanceof TFile
+      ? await this.app.vault.readBinary(existing)
+      : await this.app.vault.adapter.readBinary(path);
+    const bytes = new Uint8Array(buf);
+    plainCache.set(path, bytes);
+    return bytes;
+  }
+
   /**
-   * Uses Obsidian's native vault.getFiles() for all standard vault files (reliable & fast on
-   * Windows/macOS/Linux/iOS/Android), and only walks .obsidian/ via adapter when enabled.
+   * Scans local files and always hashes plaintext bytes (cached by mtime+size in state.hashCache)
+   * so the 3-way planner works identically for both plain and AES-256-GCM zero-knowledge vaults.
    */
   private async scanLocalFiles(
     settings: PluginSettings,
     state: SyncState
   ): Promise<{
     snapshots: Record<string, LocalFileSnapshot>;
-    bytesByPath: Map<string, Uint8Array>;
+    plainBytesByPath: Map<string, Uint8Array>;
     skippedCount: number;
     cacheUpdated: boolean;
   }> {
     const adapter = this.app.vault.adapter;
     const filterOpts = this.buildFilterOptions(settings);
-    const codec = createBlobCodec(settings.encryptionMode);
+    const plainCodec = new PlainBlobCodec();
     const snapshots: Record<string, LocalFileSnapshot> = {};
-    const bytesByPath = new Map<string, Uint8Array>();
+    const plainBytesByPath = new Map<string, Uint8Array>();
     let skippedCount = 0;
     let cacheUpdated = false;
 
@@ -216,9 +258,9 @@ export class ObsidianSyncEngine {
         hash = cached.hash;
       } else {
         const buf = await readBytes();
-        const encoded = await codec.encode(new Uint8Array(buf));
-        hash = encoded.hash;
-        bytesByPath.set(path, encoded.bytes);
+        const raw = new Uint8Array(buf);
+        hash = await plainCodec.hashBytes(raw);
+        plainBytesByPath.set(path, raw);
         state.hashCache[path] = { mtimeMs, size, hash };
         cacheUpdated = true;
       }
@@ -232,14 +274,12 @@ export class ObsidianSyncEngine {
       };
     };
 
-    // 1. All regular vault files via Obsidian Vault API
     for (const file of this.app.vault.getFiles()) {
       await recordFile(file.path, file.stat.size, file.stat.mtime, () =>
         this.app.vault.readBinary(file)
       );
     }
 
-    // 2. Optional .obsidian/ config folder scan
     if (settings.syncObsidianConfig) {
       const configDir = normalizePath(this.app.vault.configDir || ".obsidian");
       const walkConfig = async (dir: string): Promise<void> => {
@@ -263,24 +303,7 @@ export class ObsidianSyncEngine {
       await walkConfig(configDir);
     }
 
-    return { snapshots, bytesByPath, skippedCount, cacheUpdated };
-  }
-
-  private async loadEncodedBytes(
-    path: string,
-    bytesByPath: Map<string, Uint8Array>,
-    settings: PluginSettings
-  ): Promise<Uint8Array> {
-    const cached = bytesByPath.get(path);
-    if (cached) return cached;
-    const codec = createBlobCodec(settings.encryptionMode);
-    const existing = this.app.vault.getAbstractFileByPath(path);
-    const buf = existing instanceof TFile
-      ? await this.app.vault.readBinary(existing)
-      : await this.app.vault.adapter.readBinary(path);
-    const encoded = await codec.encode(new Uint8Array(buf));
-    bytesByPath.set(path, encoded.bytes);
-    return encoded.bytes;
+    return { snapshots, plainBytesByPath, skippedCount, cacheUpdated };
   }
 
   async syncNow(forceFullScan = true): Promise<SyncRunSummary> {
@@ -300,7 +323,6 @@ export class ObsidianSyncEngine {
             continue;
           }
           if (err instanceof VaultDisconnectedError) {
-            // Auto-disconnect locally without ever touching local files
             const s = this.getSettings();
             const st = this.getState();
             s.vaultId = "";
@@ -310,6 +332,7 @@ export class ObsidianSyncEngine {
             st.hashCache = {};
             st.lastSyncAt = "";
             this.localDirty = true;
+            this.clearCryptoCache();
             await this.persist();
             this.lastError = err.message;
             throw err;
@@ -328,21 +351,25 @@ export class ObsidianSyncEngine {
     const settings = this.getSettings();
     const state = this.getState();
     const client = this.buildClient();
-    const codec = createBlobCodec(settings.encryptionMode);
+    const plainCodec = new PlainBlobCodec();
     const filterOpts = this.buildFilterOptions(settings);
 
     const remoteManifest = await client.getManifest();
-    // Guard against stale local baseline colliding with a recreated same-name vault
     if (state.vaultUid && remoteManifest.vault_uid && state.vaultUid !== remoteManifest.vault_uid) {
       throw new VaultDisconnectedError(settings.vaultId, "vault_recreated");
     }
-    // Belt-and-suspenders guard: never interpret an empty rev-0 server as deleting existing synced files
     if (remoteManifest.rev === 0 && state.baseRev > 0) {
       throw new VaultDisconnectedError(settings.vaultId, "server_reset");
     }
 
-    // Zero-disk-I/O fast path for idle background polls:
-    // If no local vault events occurred and server rev is unchanged, skip disk scan and skip writing data.json.
+    const vaultEncMode: EncryptionMode =
+      remoteManifest.encryption_mode === "aes-256-gcm" ? "aes-256-gcm" : "none";
+    const cryptoSession =
+      vaultEncMode === "aes-256-gcm"
+        ? this.unlockVaultSession(remoteManifest.kdf_salt ?? "", remoteManifest.key_check ?? "")
+        : null;
+
+    // Zero-disk-I/O fast path for idle background polls
     if (
       !forceFullScan &&
       !this.localDirty &&
@@ -364,19 +391,39 @@ export class ObsidianSyncEngine {
       };
     }
 
+    // Unpack remote manifest into plaintext-keyed entries for 3-way planner
     const remoteMap: Record<string, RemoteFileEntry> = {};
+    const remoteWireHashByPath = new Map<string, string>();
     let remoteActive = 0;
+
     for (const f of remoteManifest.files) {
-      const path = normalizePath(f.path);
-      const decision = evaluateSyncFilter(path, f.deleted ? 0 : f.size, filterOpts);
+      let plainPath: string;
+      let compareHash: string;
+
+      if (cryptoSession && f.enc_meta) {
+        const meta = cryptoSession.decryptMeta(f.enc_meta);
+        plainPath = meta.p;
+        compareHash = meta.h;
+      } else {
+        plainPath = normalizePath(f.path);
+        compareHash = f.hash;
+      }
+
+      const decision = evaluateSyncFilter(plainPath, f.deleted ? 0 : f.size, filterOpts);
       if (!decision.include) {
         continue;
       }
-      remoteMap[path] = { ...f, path };
+      remoteWireHashByPath.set(plainPath, f.hash);
+      remoteMap[plainPath] = {
+        ...f,
+        path: plainPath,
+        hash: compareHash
+      };
       if (!f.deleted) remoteActive++;
     }
 
-    const { snapshots: localMap, bytesByPath, skippedCount, cacheUpdated } = await this.scanLocalFiles(settings, state);
+    const { snapshots: localMap, plainBytesByPath, skippedCount, cacheUpdated } =
+      await this.scanLocalFiles(settings, state);
     const plan = planSync(state.baseManifest, localMap, remoteMap, settings.deviceId);
 
     const conflictUploads: LocalFileSnapshot[] = [];
@@ -385,50 +432,55 @@ export class ObsidianSyncEngine {
     this.applyingRemote = true;
     try {
       for (const c of plan.conflicts) {
-        const existing = this.app.vault.getAbstractFileByPath(c.path);
-        const localRaw = new Uint8Array(
-          existing instanceof TFile
-            ? await this.app.vault.readBinary(existing)
-            : await this.app.vault.adapter.readBinary(c.path)
-        );
+        const localRaw = await this.readPlainBytes(c.path, plainBytesByPath);
         await this.writeVaultFile(c.conflictCopyPath, localRaw);
 
-        const encodedConflict = await codec.encode(localRaw);
-        bytesByPath.set(c.conflictCopyPath, encodedConflict.bytes);
+        const conflictPlainHash = await plainCodec.hashBytes(localRaw);
+        plainBytesByPath.set(c.conflictCopyPath, localRaw);
         const nowMs = Date.now();
         state.hashCache[c.conflictCopyPath] = {
           mtimeMs: nowMs,
           size: localRaw.byteLength,
-          hash: encodedConflict.hash
+          hash: conflictPlainHash
         };
         conflictUploads.push({
           path: c.conflictCopyPath,
-          hash: encodedConflict.hash,
+          hash: conflictPlainHash,
           size: localRaw.byteLength,
           mtimeMs: nowMs,
           isText: c.local.isText
         });
 
-        const remotePayload = await client.downloadBlob(c.remote.hash);
-        const plainRemote = await codec.decode(remotePayload, c.remote.encryption);
+        const wireHash = remoteWireHashByPath.get(c.path) ?? c.remote.hash;
+        const remotePayload = await client.downloadBlob(wireHash);
+        const plainRemote =
+          c.remote.encryption === "aes-256-gcm" && cryptoSession
+            ? cryptoSession.decryptBlob(remotePayload)
+            : await plainCodec.decode(remotePayload, c.remote.encryption);
         await this.writeVaultFile(c.path, plainRemote);
         const newStat = await this.app.vault.adapter.stat(c.path);
+        const remotePlainHash = c.remote.hash || (await plainCodec.hashBytes(plainRemote));
         state.hashCache[c.path] = {
           mtimeMs: newStat?.mtime ?? Date.now(),
           size: newStat?.size ?? plainRemote.byteLength,
-          hash: c.remote.hash
+          hash: remotePlainHash
         };
       }
 
       await runWithConcurrency(plan.downloads, 4, async (entry) => {
-        const payload = await client.downloadBlob(entry.hash);
-        const plain = await codec.decode(payload, entry.encryption);
+        const wireHash = remoteWireHashByPath.get(entry.path) ?? entry.hash;
+        const payload = await client.downloadBlob(wireHash);
+        const plain =
+          entry.encryption === "aes-256-gcm" && cryptoSession
+            ? cryptoSession.decryptBlob(payload)
+            : await plainCodec.decode(payload, entry.encryption);
         await this.writeVaultFile(entry.path, plain);
         const newStat = await this.app.vault.adapter.stat(entry.path);
+        const plainHash = entry.hash || (await plainCodec.hashBytes(plain));
         state.hashCache[entry.path] = {
           mtimeMs: newStat?.mtime ?? Date.now(),
           size: newStat?.size ?? plain.byteLength,
-          hash: entry.hash
+          hash: plainHash
         };
       });
 
@@ -440,47 +492,89 @@ export class ObsidianSyncEngine {
       this.applyingRemote = false;
     }
 
-    // 2. Upload & commit local changes
+    // 2. Prepare wire blobs (encrypting locally if E2EE vault) & commit
     const allUploads = [...plan.uploads, ...conflictUploads];
     let finalRev = remoteManifest.rev;
 
     if (allUploads.length > 0 || plan.deleteRemote.length > 0) {
-      const uniqueHashes = Array.from(new Set(allUploads.map((u) => u.hash)));
-      const missingHashes = await client.findMissingBlobs(uniqueHashes);
-      const missingSet = new Set(missingHashes);
+      interface PreparedUpload {
+        snapshot: LocalFileSnapshot;
+        wirePath: string;
+        wireHash: string;
+        wireBytes: Uint8Array;
+        encMeta?: string;
+      }
 
-      const uploadByHash = new Map<string, LocalFileSnapshot>();
+      const prepared: PreparedUpload[] = [];
       for (const u of allUploads) {
-        if (missingSet.has(u.hash) && !uploadByHash.has(u.hash)) {
-          uploadByHash.set(u.hash, u);
+        const plainBytes = await this.readPlainBytes(u.path, plainBytesByPath);
+        if (cryptoSession) {
+          const { cipherBytes, cipherHash } = cryptoSession.encryptBlob(plainBytes);
+          prepared.push({
+            snapshot: u,
+            wirePath: cryptoSession.encryptPathId(u.path),
+            wireHash: cipherHash,
+            wireBytes: cipherBytes,
+            encMeta: cryptoSession.encryptMeta({ p: u.path, h: u.hash })
+          });
+        } else {
+          prepared.push({
+            snapshot: u,
+            wirePath: u.path,
+            wireHash: u.hash,
+            wireBytes: plainBytes
+          });
         }
       }
 
-      await runWithConcurrency(Array.from(uploadByHash.values()), 4, async (item) => {
-        const payload = await this.loadEncodedBytes(item.path, bytesByPath, settings);
-        await client.uploadBlob(item.hash, payload);
+      const uniqueWireHashes = Array.from(new Set(prepared.map((p) => p.wireHash)));
+      const missingHashes = await client.findMissingBlobs(uniqueWireHashes);
+      const missingSet = new Set(missingHashes);
+
+      const uploadByWireHash = new Map<string, PreparedUpload>();
+      for (const item of prepared) {
+        if (missingSet.has(item.wireHash) && !uploadByWireHash.has(item.wireHash)) {
+          uploadByWireHash.set(item.wireHash, item);
+        }
+      }
+
+      await runWithConcurrency(Array.from(uploadByWireHash.values()), 4, async (item) => {
+        await client.uploadBlob(item.wireHash, item.wireBytes);
       });
 
       const changes: CommitChange[] = [];
-      for (const u of allUploads) {
+      for (const item of prepared) {
         changes.push({
-          path: u.path,
+          path: item.wirePath,
           op: "upsert",
-          hash: u.hash,
-          size: u.size,
-          mtime_ms: Math.round(u.mtimeMs),
-          encryption: settings.encryptionMode,
-          is_text: u.isText
+          hash: item.wireHash,
+          size: item.wireBytes.byteLength,
+          mtime_ms: Math.round(item.snapshot.mtimeMs),
+          encryption: vaultEncMode,
+          ...(item.encMeta ? { enc_meta: item.encMeta } : {}),
+          is_text: cryptoSession ? false : item.snapshot.isText
         });
       }
       for (const delPath of plan.deleteRemote) {
         const prev = state.baseManifest[delPath];
-        changes.push({
-          path: delPath,
-          op: "delete",
-          mtime_ms: Date.now(),
-          is_text: prev ? prev.isText : true
-        });
+        if (cryptoSession) {
+          changes.push({
+            path: cryptoSession.encryptPathId(delPath),
+            op: "delete",
+            mtime_ms: Date.now(),
+            encryption: "aes-256-gcm",
+            enc_meta: cryptoSession.encryptMeta({ p: delPath, h: "" }),
+            is_text: false
+          });
+        } else {
+          changes.push({
+            path: delPath,
+            op: "delete",
+            mtime_ms: Date.now(),
+            encryption: "none",
+            is_text: prev ? prev.isText : true
+          });
+        }
       }
 
       const msgParts: string[] = [];
@@ -497,7 +591,7 @@ export class ObsidianSyncEngine {
       finalRev = commitRes.rev;
     }
 
-    // 3. Recompute converged baseManifest and persist
+    // 3. Recompute converged baseManifest (always keyed by plaintext path & plaintext hash)
     const nextBase: Record<string, BaseFileRecord> = {};
     for (const [path, r] of Object.entries(remoteMap)) {
       if (!r.deleted) {
@@ -524,7 +618,7 @@ export class ObsidianSyncEngine {
         size: u.size,
         mtimeMs: u.mtimeMs,
         isText: u.isText,
-        encryption: settings.encryptionMode
+        encryption: vaultEncMode
       };
     }
 
@@ -576,12 +670,33 @@ export class ObsidianSyncEngine {
     };
   }
 
-  async restoreFileVersion(path: string, hash: string, encryption: "none" | "aes-256-gcm"): Promise<void> {
-    const settings = this.getSettings();
+  /**
+   * Resolves the wire path (plaintext or encrypted HMAC path ID) and fetches version history.
+   */
+  async getFileHistoryForPath(plainPath: string, limit = 30): Promise<FileHistoryResponse> {
     const client = this.buildClient();
-    const codec = createBlobCodec(settings.encryptionMode);
-    const payload = await client.downloadBlob(hash);
-    const plain = await codec.decode(payload, encryption);
+    const manifest = await client.getManifest();
+    let queryPath = normalizePath(plainPath);
+    if (manifest.encryption_mode === "aes-256-gcm") {
+      const session = this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
+      queryPath = session.encryptPathId(plainPath);
+    }
+    return client.getFileHistory(queryPath, limit);
+  }
+
+  async downloadAndDecryptBlob(hash: string, encryption: EncryptionMode): Promise<Uint8Array> {
+    const client = this.buildClient();
+    const raw = await client.downloadBlob(hash);
+    if (encryption === "aes-256-gcm") {
+      const manifest = await client.getManifest();
+      const session = this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
+      return session.decryptBlob(raw);
+    }
+    return new PlainBlobCodec().decode(raw, encryption);
+  }
+
+  async restoreFileVersion(path: string, hash: string, encryption: EncryptionMode): Promise<void> {
+    const plain = await this.downloadAndDecryptBlob(hash, encryption);
 
     this.applyingRemote = true;
     try {

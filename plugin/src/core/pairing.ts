@@ -9,8 +9,16 @@ export interface PairTicketPayload {
   code: string;
 }
 
+export function normalizePairingCode(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+export function isValidPairingCode(code: string): boolean {
+  return code.length === 6 || code.length === 8;
+}
+
 export function normalizeSixDigitCode(raw: string): string {
-  return raw.replace(/\D+/g, "");
+  return normalizePairingCode(raw);
 }
 
 export function decodePairTicket(raw: string): PairTicketPayload {
@@ -30,9 +38,9 @@ export function decodePairTicket(raw: string): PairTicketPayload {
   } catch {
     throw new Error("Unable to decode pairing ticket");
   }
-  const code = normalizeSixDigitCode(typeof parsed.code === "string" ? parsed.code : "");
-  if (parsed.v !== 1 || typeof parsed.url !== "string" || !parsed.url.trim() || code.length !== 6) {
-    throw new Error("Pairing ticket is missing server URL or valid 6-digit code");
+  const code = normalizePairingCode(typeof parsed.code === "string" ? parsed.code : "");
+  if (parsed.v !== 1 || typeof parsed.url !== "string" || !parsed.url.trim() || !isValidPairingCode(code)) {
+    throw new Error("Pairing ticket is missing server URL or valid pairing code");
   }
   return {
     v: 1,
