@@ -121,4 +121,26 @@ describe("planSync (3-way sync planner)", () => {
       "folder/LICENSE (conflict-mac_1-20261229-023045)"
     );
   });
+
+  it("re-uploads instead of deleting local file when remote lacks both record and deletion tombstone", () => {
+    const base = { "new-after-backup.md": baseRec("new-after-backup.md", "h1") };
+    const local = { "new-after-backup.md": localRec("new-after-backup.md", "h1") };
+    const remote = {};
+
+    const plan = planSync(base, local, remote, "win-1", fixedDate);
+    expect(plan.deleteLocal).toEqual([]);
+    expect(plan.uploads.map((u) => u.path)).toEqual(["new-after-backup.md"]);
+  });
+
+  it("never deletes oversized attachments that exist locally in excludedLocalPaths", () => {
+    const base = { "Assets/report.pdf": baseRec("Assets/report.pdf", "hOld") };
+    const local = {}; // excluded during local scan because it grew over maxNonTextMB
+    const remote = { "Assets/report.pdf": remoteRec("Assets/report.pdf", "hOld") };
+
+    const plan = planSync(base, local, remote, "win-1", fixedDate, new Set(["Assets/report.pdf"]));
+    expect(plan.deleteRemote).toEqual([]);
+    expect(plan.deleteLocal).toEqual([]);
+    expect(plan.downloads).toEqual([]);
+    expect(plan.uploads).toEqual([]);
+  });
 });

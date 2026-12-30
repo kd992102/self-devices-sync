@@ -106,15 +106,16 @@ type FileEntry struct {
 }
 
 type Manifest struct {
-	OwnerUserID    string      `json:"owner_user_id,omitempty"`
-	Vault          string      `json:"vault"`
-	VaultUID       string      `json:"vault_uid"`
-	EncryptionMode string      `json:"encryption_mode"`
-	KDFSalt        string      `json:"kdf_salt,omitempty"`
-	KeyCheck       string      `json:"key_check,omitempty"`
-	Rev            int64       `json:"rev"`
-	UpdatedAt      string      `json:"updated_at"`
-	Files          []FileEntry `json:"files"`
+	OwnerUserID      string      `json:"owner_user_id,omitempty"`
+	Vault            string      `json:"vault"`
+	VaultUID         string      `json:"vault_uid"`
+	EncryptionMode   string      `json:"encryption_mode"`
+	KDFSalt          string      `json:"kdf_salt,omitempty"`
+	KeyCheck         string      `json:"key_check,omitempty"`
+	Rev              int64       `json:"rev"`
+	UpdatedAt        string      `json:"updated_at"`
+	BaseRevCreatedAt string      `json:"base_rev_created_at,omitempty"`
+	Files            []FileEntry `json:"files"`
 }
 
 type Change struct {
@@ -1176,6 +1177,25 @@ func (s *Store) GetManifestForUser(ctx context.Context, ownerUserID, vaultID str
 		return nil, err
 	}
 	return m, nil
+}
+
+func (s *Store) GetRevisionCreatedAtForUser(ctx context.Context, ownerUserID, vaultID string, rev int64) (string, error) {
+	if rev <= 0 {
+		return "", nil
+	}
+	owner := normalizeOwnerID(ownerUserID)
+	var createdAt string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT created_at FROM revisions WHERE owner_user_id = ? AND vault_id = ? AND rev = ?`,
+		owner, vaultID, rev,
+	).Scan(&createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("query revision created_at: %w", err)
+	}
+	return createdAt, nil
 }
 
 func (s *Store) Commit(ctx context.Context, in CommitInput) (*CommitResult, error) {

@@ -120,23 +120,52 @@ export function evaluateSyncFilter(
     return { include: false, isText, reason: "invalid-path" };
   }
 
+  const segments = lower.split("/");
+  if (segments.includes(".git")) {
+    return { include: false, isText, reason: "always-ignored-dir" };
+  }
+
   for (const prefix of ALWAYS_IGNORED_PREFIXES) {
     if (lower.startsWith(prefix)) {
       return { include: false, isText, reason: "always-ignored-dir" };
     }
   }
 
-  const ownPluginDataPath = `.obsidian/plugins/${(opts.pluginId || DEFAULT_PLUGIN_ID).toLowerCase()}/data.json`;
-  if (ALWAYS_IGNORED_EXACT.has(lower) || lower === ownPluginDataPath) {
+  const pluginId = (opts.pluginId || DEFAULT_PLUGIN_ID).toLowerCase();
+  const configDir = normalizePath(opts.configDir || ".obsidian").toLowerCase() || ".obsidian";
+
+  // Always protect this plugin's own data.json (contains authToken & encryptionPassphrase)
+  // regardless of whether Obsidian uses default .obsidian or a custom config folder.
+  const ownPluginSuffix = `/plugins/${pluginId}/data.json`;
+  const defaultPluginSuffix = `/plugins/${DEFAULT_PLUGIN_ID}/data.json`;
+  if (
+    lower === `plugins/${pluginId}/data.json` ||
+    lower.endsWith(ownPluginSuffix) ||
+    lower === `plugins/${DEFAULT_PLUGIN_ID}/data.json` ||
+    lower.endsWith(defaultPluginSuffix)
+  ) {
     return { include: false, isText, reason: "always-ignored-file" };
   }
 
-  const fileName = lower.split("/").pop() ?? lower;
+  if (
+    ALWAYS_IGNORED_EXACT.has(lower) ||
+    lower === `${configDir}/workspace.json` ||
+    lower === `${configDir}/workspace-mobile.json`
+  ) {
+    return { include: false, isText, reason: "always-ignored-file" };
+  }
+
+  const fileName = segments[segments.length - 1] ?? lower;
   if (ALWAYS_IGNORED_NAMES.has(fileName)) {
     return { include: false, isText, reason: "system-junk" };
   }
 
-  if (lower === ".obsidian" || lower.startsWith(".obsidian/")) {
+  const isInConfigDir =
+    lower === ".obsidian" ||
+    lower.startsWith(".obsidian/") ||
+    lower === configDir ||
+    lower.startsWith(`${configDir}/`);
+  if (isInConfigDir) {
     if (!opts.syncObsidianConfig) {
       return { include: false, isText, reason: "obsidian-config-disabled" };
     }

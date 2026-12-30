@@ -541,3 +541,118 @@ func TestCloudflareAccessMultiUserRBACAndIsolation(t *testing.T) {
 		t.Fatalf("expected 507 Insufficient Storage for bob quota overflow, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestRateLimiterIgnoresSpoofedXForwardedFor(t *testing.T) {
+	// 1. Default token mode ignores X-Forwarded-For completely and keys on RemoteAddr.
+	srv, h := newTestServer(t, "real-token-value-with-enough-length")
+	srv.authLimiter = newAuthFailureLimiter(2, time.Minute)
+
+	for i, spoof := range []string{"1.1.1.1", "2.2.2.2"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+		req.RemoteAddr = "198.51.100.5:4321"
+		req.Header.Set("X-Forwarded-For", spoof)
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, rec.Code)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+	req.RemoteAddr = "198.51.100.5:4321"
+	req.Header.Set("X-Forwarded-For", "3.3.3.3")
+	req.Header.Set("Authorization", "Bearer real-token-value-with-enough-length")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("spoofing X-Forwarded-For must not bypass rate limit, got %d", rec.Code)
+	}
+
+	// 2. Cloudflare mode trusts CF-Connecting-IP and ignores spoofed X-Forwarded-For.
+	r1 := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+	r1.RemoteAddr = "172.18.0.2:1111"
+	r1.Header.Set("X-Forwarded-For", "9.9.9.9, 203.0.113.7")
+	r1.Header.Set("CF-Connecting-IP", "203.0.113.7")
+	if got := resolveClientIP(r1, true, false); got != "203.0.113.7" {
+		t.Fatalf("cloudflare mode expected CF-Connecting-IP 203.0.113.7, got %q", got)
+	}
+
+	// 3. Trusted proxy mode takes rightmost X-Forwarded-For entry, not spoofable leftmost.
+	r2 := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+	r2.RemoteAddr = "127.0.0.1:2222"
+	r2.Header.Set("X-Forwarded-For", "8.8.8.8, 198.51.100.42")
+	if got := resolveClientIP(r2, false, true); got != "198.51.100.42" {
+		t.Fatalf("trustProxy mode expected rightmost XFF 198.51.100.42, got %q", got)
+	}
+}
+
+func TestManifestIncludesBaseRevCreatedAtAndRejectsGitPath(t *testing.T) {
+	const token = "super-secret-token-for-manifest-test"
+	_, h := newTestServer(t, token)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/vaults", strings.NewReader(`{"vault_id":"Notes"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register vault got %d", rec.Code)
+	}
+
+	payload := []byte("hello")
+	hash := sha256Of(payload)
+	req = httptest.NewRequest(http.MethodPut, "/api/vaults/Notes/blobs/"+hash, bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put blob got %d", rec.Code)
+	}
+
+	// S1: API must reject committing .git/config
+	evilCommit, _ := json.Marshal(map[string]any{
+		"base_rev":  0,
+		"device_id": "dev-1",
+		"changes": []map[string]any{
+			{"path": ".git/config", "op": "upsert", "hash": hash, "size": len(payload), "mtime_ms": 1000, "is_text": true},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/vaults/Notes/commit", bytes.NewReader(evilCommit))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting .git/config commit, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid commit -> manifest?base_rev=1 returns base_rev_created_at matching commit created_at
+	goodCommit, _ := json.Marshal(map[string]any{
+		"base_rev":  0,
+		"device_id": "dev-1",
+		"changes": []map[string]any{
+			{"path": "hello.md", "op": "upsert", "hash": hash, "size": len(payload), "mtime_ms": 1000, "is_text": true},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/vaults/Notes/commit", bytes.NewReader(goodCommit))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("commit got %d: %s", rec.Code, rec.Body.String())
+	}
+	var commitRes metastore.CommitResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &commitRes)
+
+	req = httptest.NewRequest(http.MethodGet, "/api/vaults/Notes/manifest?base_rev=1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manifest got %d: %s", rec.Code, rec.Body.String())
+	}
+	var m metastore.Manifest
+	_ = json.Unmarshal(rec.Body.Bytes(), &m)
+	if m.BaseRevCreatedAt == "" || m.BaseRevCreatedAt != commitRes.CreatedAt {
+		t.Fatalf("expected base_rev_created_at=%q, got %q", commitRes.CreatedAt, m.BaseRevCreatedAt)
+	}
+}

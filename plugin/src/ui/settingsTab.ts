@@ -63,11 +63,17 @@ export class SelfSyncSettingTab extends PluginSettingTab {
     s.vaultId = targetVaultId;
     if (switched) {
       this.plugin.data.state = {
+        vaultUid: "",
+        pinnedEncryptionMode: undefined,
+        pinnedKdfSalt: undefined,
+        pinnedKeyCheck: undefined,
         baseRev: 0,
+        baseRevCreatedAt: undefined,
         baseManifest: {},
         hashCache: {},
         lastSyncAt: ""
       };
+      this.plugin.engine.clearCryptoCache();
     }
     await this.plugin.savePluginData();
     await this.plugin.triggerSync(true);
@@ -125,16 +131,51 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           btn.setButtonText("Disconnect").onClick(async () => {
             s.vaultId = "";
             this.plugin.data.state = {
+              vaultUid: "",
+              pinnedEncryptionMode: undefined,
+              pinnedKdfSalt: undefined,
+              pinnedKeyCheck: undefined,
               baseRev: 0,
+              baseRevCreatedAt: undefined,
               baseManifest: {},
               hashCache: {},
               lastSyncAt: ""
             };
+            this.plugin.engine.clearCryptoCache();
             await this.plugin.savePluginData();
             new Notice("Disconnected from remote vault. Local files are untouched.");
             this.display();
           })
         );
+      }
+
+      if (s.vaultId && this.plugin.engine.lastError) {
+        const errSetting = new Setting(containerEl)
+          .setName("Last sync error")
+          .setDesc(this.plugin.engine.lastError);
+        if (this.plugin.engine.lastError.toLowerCase().includes("rollback") ||
+            this.plugin.engine.lastError.toLowerCase().includes("diverged")) {
+          errSetting.addButton((btn) =>
+            btn.setButtonText("Reset Baseline & Merge").setWarning().onClick(async () => {
+              this.plugin.data.state.baseRev = 0;
+              this.plugin.data.state.baseRevCreatedAt = undefined;
+              this.plugin.data.state.baseManifest = {};
+              this.plugin.engine.markLocalDirty();
+              await this.plugin.savePluginData();
+              await this.plugin.triggerSync(true);
+              this.display();
+            })
+          );
+        }
+      }
+
+      const oversized = this.plugin.engine.lastSummary?.oversizedFiles ?? [];
+      if (oversized.length > 0) {
+        new Setting(containerEl)
+          .setName(`Skipped oversized attachments (${oversized.length})`)
+          .setDesc(
+            `Exceeded ${s.maxNonTextMB} MB limit (kept locally, not deleted on server): ${oversized.slice(0, 5).join(", ")}${oversized.length > 5 ? ` (+${oversized.length - 5} more)` : ""}`
+          );
       }
 
       const listEl = containerEl.createDiv({ cls: "self-sync-vault-list" });
@@ -155,6 +196,8 @@ export class SelfSyncSettingTab extends PluginSettingTab {
         titleRow.createEl("strong", { text: v.vault_id });
         if (v.encryption_mode === "aes-256-gcm") {
           titleRow.createSpan({ cls: "self-sync-badge is-subtle", text: "E2EE" });
+        } else {
+          titleRow.createSpan({ cls: "self-sync-badge is-subtle", text: "Plaintext" });
         }
         if (isCurrent) {
           titleRow.createSpan({ cls: "self-sync-badge", text: "Connected" });

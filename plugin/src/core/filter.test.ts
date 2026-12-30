@@ -62,9 +62,39 @@ describe("SyncFilter", () => {
 
   it("always excludes .git, .trash, system junk, and custom ignore patterns", () => {
     expect(evaluateSyncFilter(".git/HEAD", 20, defaultOpts).include).toBe(false);
+    expect(evaluateSyncFilter(".GIT/config", 20, defaultOpts).include).toBe(false);
+    expect(evaluateSyncFilter("sub/.git/config", 20, defaultOpts).include).toBe(false);
     expect(evaluateSyncFilter(".trash/old.md", 20, defaultOpts).include).toBe(false);
     expect(evaluateSyncFilter("Notes/.DS_Store", 20, defaultOpts).include).toBe(false);
     expect(evaluateSyncFilter("Private/diary.md", 20, defaultOpts).include).toBe(false);
     expect(evaluateSyncFilter("Notes/draft.tmp", 20, defaultOpts).include).toBe(false);
+  });
+
+  it("protects plugin data.json and workspace files when using a custom Obsidian configDir", () => {
+    const customDisabled: SyncFilterOptions = {
+      ...defaultOpts,
+      syncObsidianConfig: false,
+      configDir: ".obsidian-mobile"
+    };
+    expect(evaluateSyncFilter(".obsidian-mobile/app.json", 50, customDisabled).include).toBe(false);
+
+    const customEnabled: SyncFilterOptions = {
+      ...defaultOpts,
+      syncObsidianConfig: true,
+      configDir: ".obsidian-mobile"
+    };
+    expect(evaluateSyncFilter(".obsidian-mobile/app.json", 50, customEnabled).include).toBe(true);
+    expect(evaluateSyncFilter(".obsidian-mobile/workspace.json", 50, customEnabled).include).toBe(false);
+    expect(evaluateSyncFilter(".obsidian-mobile/workspace-mobile.json", 50, customEnabled).include).toBe(false);
+    expect(
+      evaluateSyncFilter(".obsidian-mobile/plugins/self-devices-sync/data.json", 50, customEnabled).include
+    ).toBe(false);
+    // Defense-in-depth: protects data.json even if configDir is not explicitly passed
+    expect(
+      evaluateSyncFilter(".other-config/plugins/self-devices-sync/data.json", 50, {
+        ...defaultOpts,
+        syncObsidianConfig: true
+      }).include
+    ).toBe(false);
   });
 });

@@ -108,7 +108,11 @@ func (m *Mirror) repoDir(ownerUserID, vaultID string) string {
 }
 
 func (m *Mirror) runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	// Hardened defaults prevent malicious or corrupted repo configs from executing hooks or fsmonitor helpers.
+	safeArgs := make([]string, 0, len(args)+4)
+	safeArgs = append(safeArgs, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+	safeArgs = append(safeArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", safeArgs...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -140,7 +144,20 @@ func (m *Mirror) ensureRepo(ctx context.Context, dir string) error {
 	return nil
 }
 
+func containsGitSegment(rel string) bool {
+	norm := strings.ReplaceAll(rel, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
 func safeJoin(base, rel string) (string, error) {
+	if containsGitSegment(rel) {
+		return "", fmt.Errorf("forbidden .git path segment: %q", rel)
+	}
 	cleanBase, err := filepath.Abs(base)
 	if err != nil {
 		return "", err

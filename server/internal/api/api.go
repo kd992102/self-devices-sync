@@ -34,9 +34,10 @@ type CFVerifier interface {
 }
 
 type Options struct {
-	AuthMode         string
-	CFVerifier       CFVerifier
-	RevokedRetention time.Duration
+	AuthMode          string
+	CFVerifier        CFVerifier
+	RevokedRetention  time.Duration
+	TrustProxyHeaders bool
 }
 
 type principalKey struct{}
@@ -61,19 +62,20 @@ func principalFrom(ctx context.Context) authPrincipal {
 }
 
 type Server struct {
-	version          string
-	authMode         string
-	authToken        string
-	cfVerifier       CFVerifier
-	gitMirrorEnabled bool
-	dataDir          string
-	pluginDistDir    string
-	retention        time.Duration
-	revokedRetention time.Duration
-	svc              *syncsvc.Service
-	pairing          *pairing.Manager
-	authLimiter      *authFailureLimiter
-	pairLimiter      *authFailureLimiter
+	version           string
+	authMode          string
+	authToken         string
+	cfVerifier        CFVerifier
+	trustProxyHeaders bool
+	gitMirrorEnabled  bool
+	dataDir           string
+	pluginDistDir     string
+	retention         time.Duration
+	revokedRetention  time.Duration
+	svc               *syncsvc.Service
+	pairing           *pairing.Manager
+	authLimiter       *authFailureLimiter
+	pairLimiter       *authFailureLimiter
 }
 
 func New(version, authToken string, gitMirrorEnabled bool, dataDir, pluginDistDir string, retention time.Duration, svc *syncsvc.Service) *Server {
@@ -93,20 +95,25 @@ func NewWithOptions(version, authToken string, gitMirrorEnabled bool, dataDir, p
 		mode = AuthModeToken
 	}
 	return &Server{
-		version:          version,
-		authMode:         mode,
-		authToken:        authToken,
-		cfVerifier:       opts.CFVerifier,
-		gitMirrorEnabled: gitMirrorEnabled,
-		dataDir:          dataDir,
-		pluginDistDir:    pluginDistDir,
-		retention:        retention,
-		revokedRetention: revokedRet,
-		svc:              svc,
-		pairing:          pairing.NewManager(),
-		authLimiter:      newAuthFailureLimiter(20, 5*time.Minute),
-		pairLimiter:      newAuthFailureLimiter(5, 10*time.Minute),
+		version:           version,
+		authMode:          mode,
+		authToken:         authToken,
+		cfVerifier:        opts.CFVerifier,
+		trustProxyHeaders: opts.TrustProxyHeaders,
+		gitMirrorEnabled:  gitMirrorEnabled,
+		dataDir:           dataDir,
+		pluginDistDir:     pluginDistDir,
+		retention:         retention,
+		revokedRetention:  revokedRet,
+		svc:               svc,
+		pairing:           pairing.NewManager(),
+		authLimiter:       newAuthFailureLimiter(20, 5*time.Minute),
+		pairLimiter:       newAuthFailureLimiter(5, 10*time.Minute),
 	}
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	return resolveClientIP(r, s.isCloudflareMode(), s.trustProxyHeaders)
 }
 
 func (s *Server) isCloudflareMode() bool {
@@ -279,7 +286,7 @@ func (s *Server) webUserAuthMiddleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "server auth token not configured")
 			return
 		}
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		now := time.Now()
 		if s.authLimiter != nil && s.authLimiter.isBlocked(ip, now) {
 			w.Header().Set("Retry-After", "300")
@@ -314,7 +321,7 @@ func (s *Server) deviceOrAdminAuthMiddleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "server auth token not configured")
 			return
 		}
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		now := time.Now()
 		if s.authLimiter != nil && s.authLimiter.isBlocked(ip, now) {
 			w.Header().Set("Retry-After", "300")
@@ -392,7 +399,7 @@ func (s *Server) adminAuthMiddleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "server auth token not configured")
 			return
 		}
-		ip := clientIP(r)
+		ip := s.clientIP(r)
 		now := time.Now()
 		if s.authLimiter != nil && s.authLimiter.isBlocked(ip, now) {
 			w.Header().Set("Retry-After", "300")
@@ -535,7 +542,7 @@ func (s *Server) handleCreatePairingCode(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleClaimPairingCode(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	now := time.Now()
 	if s.pairLimiter != nil && s.pairLimiter.isBlocked(ip, now) {
 		w.Header().Set("Retry-After", "600")
@@ -958,6 +965,13 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 		}
 		return
+	}
+	if rawBaseRev := strings.TrimSpace(r.URL.Query().Get("base_rev")); rawBaseRev != "" {
+		if baseRev, parseErr := strconv.ParseInt(rawBaseRev, 10, 64); parseErr == nil && baseRev > 0 {
+			if createdAt, revErr := s.svc.GetRevisionCreatedAtForUser(r.Context(), p.UserID, vault, baseRev); revErr == nil {
+				m.BaseRevCreatedAt = createdAt
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, m)
 }

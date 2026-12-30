@@ -56,6 +56,28 @@ export class QuotaExceededError extends Error {
   }
 }
 
+export class SyncSecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SyncSecurityError";
+  }
+}
+
+export class ServerRollbackError extends Error {
+  constructor(
+    public readonly vaultId: string,
+    public readonly localBaseRev: number,
+    public readonly remoteRev: number,
+    message?: string
+  ) {
+    super(
+      message ??
+        `Server revision rollback detected for "${vaultId}" (local base rev ${localBaseRev}, server rev ${remoteRev}). Sync halted to protect local notes.`
+    );
+    this.name = "ServerRollbackError";
+  }
+}
+
 export class SyncApiClient {
   private readonly baseUrl: string;
 
@@ -163,9 +185,10 @@ export class SyncApiClient {
     return res.json as GCReport;
   }
 
-  async getManifest(): Promise<RemoteManifest> {
+  async getManifest(baseRev?: number): Promise<RemoteManifest> {
+    const query = baseRev && baseRev > 0 ? `?base_rev=${encodeURIComponent(String(baseRev))}` : "";
     const res = await this.transport({
-      url: `${this.vaultBase()}/manifest`,
+      url: `${this.vaultBase()}/manifest${query}`,
       method: "GET",
       headers: this.authHeaders()
     });

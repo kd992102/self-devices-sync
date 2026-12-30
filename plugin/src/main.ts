@@ -1,5 +1,10 @@
 import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
-import { claimPairingCode, VaultDisconnectedError } from "./core/client";
+import {
+  claimPairingCode,
+  ServerRollbackError,
+  SyncSecurityError,
+  VaultDisconnectedError
+} from "./core/client";
 import { decodePairTicket, isValidPairingCode, normalizePairingCode, PAIR_TICKET_PREFIX } from "./core/pairing";
 import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
 import { createObsidianTransport, ObsidianSyncEngine } from "./obsidian/syncEngine";
@@ -318,6 +323,14 @@ export default class SelfHostedSyncPlugin extends Plugin {
           );
         }
       }
+      if (manual && summary.oversizedFiles.length > 0) {
+        const sample = summary.oversizedFiles.slice(0, 3).join(", ");
+        const extra = summary.oversizedFiles.length > 3 ? ` (+${summary.oversizedFiles.length - 3} more)` : "";
+        new Notice(
+          `Skipped ${summary.oversizedFiles.length} file(s) over ${this.data.settings.maxNonTextMB} MB limit (kept locally, not deleted): ${sample}${extra}`,
+          8000
+        );
+      }
     } catch (err) {
       if (err instanceof VaultDisconnectedError) {
         this.setStatus("Sync: disconnected");
@@ -325,6 +338,19 @@ export default class SelfHostedSyncPlugin extends Plugin {
           `Sync for vault "${err.vaultId}" was disconnected on the server. Local files remain intact.`,
           8000
         );
+        return;
+      }
+      if (err instanceof ServerRollbackError) {
+        this.setStatus("Sync: rollback halted", true);
+        new Notice(
+          `${err.message} Open Self Devices Sync settings to reset baseline and merge safely.`,
+          10000
+        );
+        return;
+      }
+      if (err instanceof SyncSecurityError) {
+        this.setStatus("Sync: security halt", true);
+        new Notice(err.message, 10000);
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);

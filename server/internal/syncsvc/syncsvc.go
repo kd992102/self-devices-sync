@@ -125,7 +125,7 @@ func ValidatePath(p string) error {
 		return ErrInvalidPath
 	}
 	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git") {
 			return ErrInvalidPath
 		}
 	}
@@ -333,6 +333,13 @@ func (s *Service) GetManifestForUser(ctx context.Context, ownerUserID, vaultID s
 		return nil, ErrInvalidVault
 	}
 	return s.meta.GetManifestForUser(ctx, normalizeOwner(ownerUserID), vaultID)
+}
+
+func (s *Service) GetRevisionCreatedAtForUser(ctx context.Context, ownerUserID, vaultID string, rev int64) (string, error) {
+	if !ValidateVaultID(vaultID) {
+		return "", ErrInvalidVault
+	}
+	return s.meta.GetRevisionCreatedAtForUser(ctx, normalizeOwner(ownerUserID), vaultID, rev)
 }
 
 func (s *Service) FindMissingBlobs(hashes []string) ([]string, error) {
