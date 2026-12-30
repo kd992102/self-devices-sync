@@ -1,6 +1,6 @@
 # self-devices-sync
 
-A lightweight, self-hosted cross-device differential sync and Git-mirrored backup microservice for Obsidian — built for users who want full ownership of their notes across **Windows, macOS, Linux, iOS, and Android** on a small VPS or **Oracle Cloud Always Free Tier**.
+A lightweight, self-hosted cross-device differential sync and Git-mirrored backup microservice for Obsidian — built for users who want full ownership of their notes across **Windows, macOS, Linux, iOS, and Android** on a small VPS, **Google Cloud Always Free (`e2-micro`)**, or **Oracle Cloud Always Free Tier**.
 
 ---
 
@@ -62,7 +62,13 @@ Edit `.env`:
 - For Tailscale mode, set `TS_AUTHKEY` from [Tailscale Admin Console > Keys](https://console.tailscale.com/admin/settings/keys) and enable **MagicDNS** and **HTTPS Certificates** in Tailscale DNS settings.
 
 ### 2. Start the Server
-- **Tailscale Sidecar mode (recommended, zero public ports)**:
+- **Google Cloud Always Free (one-command automated deployment via Cloud Shell)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/kd992102/self-devices-sync/main/scripts/deploy-gcp.sh -o deploy-gcp.sh
+  bash deploy-gcp.sh
+  ```
+  See the [Google Cloud Always Free Deployment Guide](docs/GCP_DEPLOY.md) for details, `--dry-run` preview, and billing/key-expiry checklist.
+- **Tailscale Sidecar mode (recommended for local/VPS, zero public ports)**:
   ```bash
   docker compose up -d --build
   ```
@@ -70,9 +76,9 @@ Edit `.env`:
   ```bash
   docker compose -f docker-compose.standalone.yml up -d --build
   ```
-- **Oracle Cloud Always Free Production mode (ARM64 + Block Volume `/data/self-devices-sync`)**:
+- **Oracle Cloud Always Free Production mode (ARM64/AMD64 + `/data/self-devices-sync`)**:
   ```bash
-  docker compose -f docker-compose.oci-prod.yml up -d --build
+  docker compose -f docker-compose.oci-prod.yml up -d
   ```
 
 ### 3. Onboard Your Devices
@@ -103,6 +109,7 @@ Edit `.env`:
 
 ## Documentation & Roadmap
 
+- [Google Cloud Always Free Deployment Guide](docs/GCP_DEPLOY.md) (with automated [`scripts/deploy-gcp.sh`](scripts/deploy-gcp.sh))
 - [Oracle Cloud Always Free Deployment Guide](docs/OCI_DEPLOY.md)
 - [Sync Protocol Specification](docs/SYNC_PROTOCOL.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
