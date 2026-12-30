@@ -2,6 +2,7 @@ package pairing
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,5 +65,24 @@ func TestPairingExpirationAndBruteForceSelfDestruct(t *testing.T) {
 	now = now.Add(4 * time.Minute)
 	if _, err := mgr.Claim(t2.Code); !errors.Is(err, ErrInvalidOrExpired) {
 		t.Fatalf("expected expired error, got %v", err)
+	}
+}
+
+func TestPairingHighEntropyEightCharOwnerScoped(t *testing.T) {
+	mgr := NewManager()
+	ticket, err := mgr.CreateForUser("usr_alice", "Alice Phone", 3*time.Minute, true)
+	if err != nil {
+		t.Fatalf("CreateForUser failed: %v", err)
+	}
+	if len(ticket.Code) != 8 || ticket.OwnerUserID != "usr_alice" {
+		t.Fatalf("unexpected 8-char ticket: %+v", ticket)
+	}
+	formatted := FormatCode(ticket.Code)
+	if len(formatted) != 9 || formatted[4] != '-' {
+		t.Fatalf("expected XXXX-XXXX format, got %q", formatted)
+	}
+	claimed, err := mgr.Claim(strings.ToLower(formatted))
+	if err != nil || claimed.OwnerUserID != "usr_alice" {
+		t.Fatalf("Claim failed: claimed=%+v err=%v", claimed, err)
 	}
 }

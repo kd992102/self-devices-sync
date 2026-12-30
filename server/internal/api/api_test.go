@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"obsidian-sync-server/internal/blobstore"
+	"obsidian-sync-server/internal/cfauth"
 	"obsidian-sync-server/internal/metastore"
 	"obsidian-sync-server/internal/syncsvc"
 )
@@ -344,5 +345,199 @@ func TestDevicePairingQRClaimAndRevocation(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked device ping expected 401, got %d", rec.Code)
+	}
+}
+
+type stubCFVerifier struct {
+	emailsByToken map[string]string
+}
+
+func (s *stubCFVerifier) VerifyRequest(r *http.Request) (*cfauth.Claims, error) {
+	raw := r.Header.Get(cfauth.HeaderJWTAssertion)
+	if raw == "" {
+		return nil, cfauth.ErrMissingToken
+	}
+	email, ok := s.emailsByToken[raw]
+	if !ok {
+		return nil, cfauth.ErrSignatureCheck
+	}
+	return &cfauth.Claims{Email: email, Subject: "sub-" + email}, nil
+}
+
+func TestCloudflareAccessMultiUserRBACAndIsolation(t *testing.T) {
+	root := t.TempDir()
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = ms.Close() })
+
+	pluginDist := filepath.Join(root, "plugin-dist")
+	_ = os.MkdirAll(pluginDist, 0o750)
+	_ = os.WriteFile(filepath.Join(pluginDist, "main.js"), []byte("console.log('plugin')"), 0o640)
+
+	svc := syncsvc.New(bs, ms, nil)
+	svc.SetRequireE2EE(true)
+	if err := svc.MigrateDefaultOwnerEmail(t.Context(), "admin@example.com"); err != nil {
+		t.Fatalf("MigrateDefaultOwnerEmail: %v", err)
+	}
+	if _, err := svc.CreateUser(t.Context(), "alice@example.com", "Alice", "member", 1024*1024); err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	if _, err := svc.CreateUser(t.Context(), "bob@example.com", "Bob", "member", 128); err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+
+	ver := &stubCFVerifier{
+		emailsByToken: map[string]string{
+			"jwt-admin":    "admin@example.com",
+			"jwt-alice":    "alice@example.com",
+			"jwt-bob":      "bob@example.com",
+			"jwt-stranger": "stranger@example.com",
+		},
+	}
+
+	srv := NewWithOptions("0.4.0", "", false, root, pluginDist, 30*24*time.Hour, svc, Options{
+		AuthMode:   AuthModeCloudflareAccess,
+		CFVerifier: ver,
+	})
+	h := srv.Handler()
+
+	// 1. Public /plugin/main.js and /install.sh MUST be disabled (404) in Cloudflare mode
+	for _, p := range []string{"/plugin/main.js", "/install.sh", "/install.ps1"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for %s in cloudflare-access mode, got %d", p, rec.Code)
+		}
+	}
+
+	// 2. Stranger not on allowlist gets 403 Forbidden even with valid CF JWT
+	req := httptest.NewRequest(http.MethodGet, "/api/me/profile", nil)
+	req.Header.Set(cfauth.HeaderJWTAssertion, "jwt-stranger")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-allowlisted email, got %d", rec.Code)
+	}
+
+	// 3. Alice (member) can access /api/me/profile but is FORBIDDEN (403) on /api/admin/users
+	req = httptest.NewRequest(http.MethodGet, "/api/me/profile", nil)
+	req.Header.Set(cfauth.HeaderJWTAssertion, "jwt-alice")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice /api/me/profile got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	req.Header.Set(cfauth.HeaderJWTAssertion, "jwt-alice")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("member accessing /api/admin/users expected 403, got %d", rec.Code)
+	}
+
+	// 4. Admin can list users via /api/admin/users
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	req.Header.Set(cfauth.HeaderJWTAssertion, "jwt-admin")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alice@example.com") {
+		t.Fatalf("admin /api/admin/users got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Alice generates 8-char high-entropy pairing code and claims a device token bound to Alice
+	pairFor := func(jwt string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/me/pairing-codes", strings.NewReader(`{"label":"Phone"}`))
+		req.Header.Set(cfauth.HeaderJWTAssertion, jwt)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create pairing code got %d: %s", rec.Code, rec.Body.String())
+		}
+		var pr struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &pr)
+		if len(pr.Code) != 8 {
+			t.Fatalf("expected 8-char code in cloudflare-access mode, got %q", pr.Code)
+		}
+		cb, _ := json.Marshal(map[string]any{"code": pr.Code[:4] + "-" + pr.Code[4:], "platform": "ios"})
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/pair/claim", bytes.NewReader(cb)))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("claim pairing code got %d: %s", rec2.Code, rec2.Body.String())
+		}
+		var cr struct {
+			AuthToken string `json:"auth_token"`
+		}
+		_ = json.Unmarshal(rec2.Body.Bytes(), &cr)
+		return cr.AuthToken
+	}
+
+	aliceTok := pairFor("jwt-alice")
+	bobTok := pairFor("jwt-bob")
+
+	// 6. REQUIRE_E2EE rejects plain vault registration, accepts aes-256-gcm vault
+	req = httptest.NewRequest(http.MethodPost, "/api/vaults", strings.NewReader(`{"vault_id":"Notes"}`))
+	req.Header.Set("Authorization", "Bearer "+aliceTok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for plain vault when REQUIRE_E2EE=true, got %d", rec.Code)
+	}
+
+	regBody := `{"vault_id":"Notes","encryption_mode":"aes-256-gcm","kdf_salt":"c2FsdA==","key_check":"deadbeef"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/vaults", strings.NewReader(regBody))
+	req.Header.Set("Authorization", "Bearer "+aliceTok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice register encrypted vault got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Alice uploads a blob; Bob must NOT see Alice's vault or blob!
+	cipherBlob := []byte("encrypted-ciphertext-payload-12345")
+	hash := sha256Of(cipherBlob)
+	req = httptest.NewRequest(http.MethodPut, "/api/vaults/Notes/blobs/"+hash, bytes.NewReader(cipherBlob))
+	req.Header.Set("Authorization", "Bearer "+aliceTok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice put blob got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/vaults", nil)
+	req.Header.Set("Authorization", "Bearer "+bobTok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Notes") {
+		t.Fatalf("bob must not see alice's Notes vault: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/vaults/Notes/blobs/"+hash, nil)
+	req.Header.Set("Authorization", "Bearer "+bobTok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("bob must get 404 for alice's blob, got %d", rec.Code)
+	}
+
+	// 7. Bob exceeds 128-byte quota -> 507 Insufficient Storage
+	big := make([]byte, 512)
+	for i := range big {
+		big[i] = byte((i*37 + 11) ^ (i >> 1))
+	}
+	req = httptest.NewRequest(http.MethodPut, "/api/vaults/Notes/blobs/"+sha256Of(big), bytes.NewReader(big))
+	req.Header.Set("Authorization", "Bearer "+bobTok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 Insufficient Storage for bob quota overflow, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

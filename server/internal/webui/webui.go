@@ -16,7 +16,10 @@ var allowedPluginFiles = map[string]string{
 	"/plugin/styles.css":    "text/css; charset=utf-8",
 }
 
-func Handler(pluginDistDir string) http.Handler {
+// Handler serves the embedded Web Console and optional local plugin download assets.
+// When serveLocalInstaller is false (recommended in public/Cloudflare mode), /install.*
+// and /plugin/* are disabled to prevent unauthenticated binary egress on public domains.
+func Handler(pluginDistDir string, serveLocalInstaller bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -31,15 +34,23 @@ func Handler(pluginDistDir string) http.Handler {
 			serveEmbedded(w, "join.html", "text/html; charset=utf-8")
 			return
 		case "/install.ps1":
+			if !serveLocalInstaller {
+				http.NotFound(w, r)
+				return
+			}
 			serveEmbedded(w, "install.ps1", "text/plain; charset=utf-8")
 			return
 		case "/install.sh":
+			if !serveLocalInstaller {
+				http.NotFound(w, r)
+				return
+			}
 			serveEmbedded(w, "install.sh", "text/x-shellscript; charset=utf-8")
 			return
 		}
 
 		if ct, ok := allowedPluginFiles[r.URL.Path]; ok {
-			if pluginDistDir == "" {
+			if !serveLocalInstaller || pluginDistDir == "" {
 				http.NotFound(w, r)
 				return
 			}

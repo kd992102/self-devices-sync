@@ -15,23 +15,50 @@ import (
 
 	"obsidian-sync-server/internal/api"
 	"obsidian-sync-server/internal/blobstore"
+	"obsidian-sync-server/internal/cfauth"
 	"obsidian-sync-server/internal/gitmirror"
 	"obsidian-sync-server/internal/metastore"
 	"obsidian-sync-server/internal/syncsvc"
 )
 
-const serverVersion = "0.3.2"
+const serverVersion = "0.4.0"
 
 type Config struct {
-	ListenAddr                string
-	DataDir                   string
-	AuthToken                 string
-	MaxBlobBytes              int64
-	GitMirrorEnabled          bool
-	GitMirrorRemote           string
-	PluginDistDir             string
-	DisconnectedRetentionDays int
+	ListenAddr                 string
+	DataDir                    string
+	AuthMode                   string
+	AuthToken                  string
+	CFTeamDomain               string
+	CFAccessAud                string
+	AdminEmails                []string
+	AllowedEmails              []string
+	MigrateDefaultOwnerEmail   string
+	RequireE2EE                bool
+	DefaultUserQuotaBytes      int64
+	MaxBlobBytes               int64
+	GitMirrorEnabled           bool
+	GitMirrorRemote            string
+	PluginDistDir              string
+	DisconnectedRetentionDays  int
 	RevokedDeviceRetentionDays int
+}
+
+func parseCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func parseBoolEnv(key string, def bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if raw == "" {
+		return def
+	}
+	return raw == "true" || raw == "1" || raw == "yes"
 }
 
 func loadConfig() Config {
@@ -43,15 +70,23 @@ func loadConfig() Config {
 	if dataDir == "" {
 		dataDir = "/data"
 	}
+	authMode := strings.ToLower(strings.TrimSpace(os.Getenv("AUTH_MODE")))
+	if authMode == "" {
+		authMode = api.AuthModeToken
+	}
+
 	maxBlobBytes := int64(50 * 1024 * 1024)
 	if raw := os.Getenv("MAX_BLOB_BYTES"); raw != "" {
 		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
 			maxBlobBytes = v
 		}
 	}
-	gitMirrorEnabled := true
-	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("GIT_MIRROR_ENABLED"))); raw == "false" || raw == "0" || raw == "no" {
-		gitMirrorEnabled = false
+
+	defaultQuotaBytes := metastore.DefaultQuotaBytes
+	if raw := strings.TrimSpace(os.Getenv("DEFAULT_USER_QUOTA_MB")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			defaultQuotaBytes = v * 1024 * 1024
+		}
 	}
 
 	pluginDistDir := strings.TrimSpace(os.Getenv("PLUGIN_DIST_DIR"))
@@ -64,7 +99,6 @@ func loadConfig() Config {
 			retentionDays = v
 		}
 	}
-
 	revokedDeviceDays := 3
 	if raw := strings.TrimSpace(os.Getenv("REVOKED_DEVICE_RETENTION_DAYS")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v >= 1 {
@@ -75,9 +109,17 @@ func loadConfig() Config {
 	return Config{
 		ListenAddr:                 listenAddr,
 		DataDir:                    dataDir,
+		AuthMode:                   authMode,
 		AuthToken:                  os.Getenv("SYNC_AUTH_TOKEN"),
+		CFTeamDomain:               strings.TrimSpace(os.Getenv("CF_TEAM_DOMAIN")),
+		CFAccessAud:                strings.TrimSpace(os.Getenv("CF_ACCESS_AUD")),
+		AdminEmails:                parseCSV(os.Getenv("ADMIN_EMAILS")),
+		AllowedEmails:              parseCSV(os.Getenv("ALLOWED_EMAILS")),
+		MigrateDefaultOwnerEmail:   strings.TrimSpace(os.Getenv("MIGRATE_DEFAULT_OWNER_EMAIL")),
+		RequireE2EE:                parseBoolEnv("REQUIRE_E2EE", false),
+		DefaultUserQuotaBytes:      defaultQuotaBytes,
 		MaxBlobBytes:               maxBlobBytes,
-		GitMirrorEnabled:           gitMirrorEnabled,
+		GitMirrorEnabled:           parseBoolEnv("GIT_MIRROR_ENABLED", true),
 		GitMirrorRemote:            strings.TrimSpace(os.Getenv("GIT_MIRROR_REMOTE")),
 		PluginDistDir:              pluginDistDir,
 		DisconnectedRetentionDays:  retentionDays,
@@ -120,10 +162,44 @@ func main() {
 		}
 	}
 
+	svc := syncsvc.New(blobs, meta, hook)
+	svc.SetRequireE2EE(cfg.RequireE2EE)
+	svc.SetDefaultQuotaBytes(cfg.DefaultUserQuotaBytes)
+
+	bootCtx := context.Background()
+	if cfg.MigrateDefaultOwnerEmail != "" {
+		if err := svc.MigrateDefaultOwnerEmail(bootCtx, cfg.MigrateDefaultOwnerEmail); err != nil {
+			log.Fatalf("migrate default owner email: %v", err)
+		}
+		log.Printf("[bootstrap] ensured legacy default owner is bound to %s", cfg.MigrateDefaultOwnerEmail)
+	}
+	if len(cfg.AdminEmails) > 0 {
+		if err := svc.EnsureSeededUsers(bootCtx, cfg.AdminEmails, "admin"); err != nil {
+			log.Fatalf("seed ADMIN_EMAILS: %v", err)
+		}
+	}
+	if len(cfg.AllowedEmails) > 0 {
+		if err := svc.EnsureSeededUsers(bootCtx, cfg.AllowedEmails, "member"); err != nil {
+			log.Fatalf("seed ALLOWED_EMAILS: %v", err)
+		}
+	}
+
+	var cfVer api.CFVerifier
+	if cfg.AuthMode == api.AuthModeCloudflareAccess {
+		v, err := cfauth.NewVerifier(cfg.CFTeamDomain, cfg.CFAccessAud)
+		if err != nil {
+			log.Fatalf("init cloudflare access verifier: %v", err)
+		}
+		cfVer = v
+	}
+
 	retention := time.Duration(cfg.DisconnectedRetentionDays) * 24 * time.Hour
 	revokedRetention := time.Duration(cfg.RevokedDeviceRetentionDays) * 24 * time.Hour
-	svc := syncsvc.New(blobs, meta, hook)
-	httpSrv := api.New(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.DataDir, cfg.PluginDistDir, retention, svc)
+	httpSrv := api.NewWithOptions(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.DataDir, cfg.PluginDistDir, retention, svc, api.Options{
+		AuthMode:         cfg.AuthMode,
+		CFVerifier:       cfVer,
+		RevokedRetention: revokedRetention,
+	})
 
 	// Background scheduler: purges expired disconnected vaults (30d) & revoked device records (3d)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -162,8 +238,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("obsidian-sync-server v%s listening on %s (data_dir=%s, git_mirror=%v)",
-			serverVersion, cfg.ListenAddr, cfg.DataDir, cfg.GitMirrorEnabled)
+		log.Printf("self-devices-sync-server v%s listening on %s (auth_mode=%s, require_e2ee=%v, data_dir=%s, git_mirror=%v)",
+			serverVersion, cfg.ListenAddr, cfg.AuthMode, cfg.RequireE2EE, cfg.DataDir, cfg.GitMirrorEnabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server error: %v", err)
 		}
