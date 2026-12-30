@@ -31,7 +31,8 @@ This guide explains how to host a **shared, strictly isolated multi-user sync se
    - Save and copy the **Application Audience (AUD) Tag** (`CF_ACCESS_AUD`) and your **Team Domain** (`<your-team>.cloudflareaccess.com`, shown under Settings -> Custom Pages / General).
 4. Create **Application 2 (Bypass for Device Sync API & Pairing Claim)** so Obsidian Desktop/Mobile apps can sync using their revocable Bearer tokens (`sds_dev_...`) without interactive browser cookies:
    - **Application name**: `Self Devices Sync API Bypass`
-   - **Application domains (add two paths on `sync.example.com`)**:
+   - **Application domains (add four paths on `sync.example.com`)**:
+     - `sync.example.com/api/vaults`
      - `sync.example.com/api/vaults/*`
      - `sync.example.com/api/ping`
      - `sync.example.com/api/pair/claim`
@@ -53,7 +54,7 @@ In Cloudflare Dashboard -> your domain -> **Security** -> **WAF** -> **Custom ru
    - Expression: `(http.host eq "sync.example.com") and not (http.request.uri.path eq "/" or http.request.uri.path eq "/join" or starts_with(http.request.uri.path, "/api/") or starts_with(http.request.uri.path, "/cdn-cgi/"))`
    - Action: **Block**
 3. **Rule 3 — Sync API Bearer Prefix Guard (Drop Unauthenticated API Traffic at Edge)**:
-   - Expression: `(http.host eq "sync.example.com") and (starts_with(http.request.uri.path, "/api/vaults/") or http.request.uri.path eq "/api/ping") and not starts_with(http.request.headers["authorization"][0], "Bearer sds_dev_")`
+   - Expression: `(http.host eq "sync.example.com") and (starts_with(http.request.uri.path, "/api/vaults") or http.request.uri.path eq "/api/ping") and not starts_with(http.request.headers["authorization"][0], "Bearer sds_dev_")`
    - Action: **Block**
 4. **Rate Limiting Rule — Pairing Claim Endpoint**:
    - Expression: `(http.host eq "sync.example.com") and (http.request.uri.path eq "/api/pair/claim")`
@@ -98,6 +99,8 @@ bash deploy-gcp.sh --mode cloudflare
 ---
 
 ## 5. How Your 5 Users Onboard (Zero Server Setup Needed)
+
+> **Checklist when adding a new user**: Make sure the user's Gmail address is added in all three places: (1) **Cloudflare Access** `Allow` policy, (2) **GCP OAuth Consent Screen -> Test users** (if your Google OAuth app is in Testing mode), and (3) **Web Console -> Allowed Users & Quotas** (or `ALLOWED_EMAILS` in `.env`).
 
 1. Friend opens `https://sync.example.com/` in their browser and signs in with their allowed **Google account** (via Cloudflare Access).
 2. In the Web Console, they see only **their own quota, devices, and vaults**. They click **Generate Pairing Code** (issues a single-use 8-character code + QR link valid for 3 minutes).

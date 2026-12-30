@@ -79,6 +79,17 @@ export class SyncApiClient {
     return `${this.baseUrl}/api/vaults/${encodeURIComponent(this.vaultId)}`;
   }
 
+  private requireJson<T>(res: HttpResponse, action: string): T {
+    if (res.json === undefined || res.json === null || typeof res.json !== "object") {
+      const snippet = (res.text || "").trim().slice(0, 120);
+      const hint = snippet.startsWith("<")
+        ? " (received HTML instead of JSON — if using Cloudflare Access, ensure /api/vaults, /api/vaults/*, /api/ping, and /api/pair/claim are in your Bypass application)"
+        : "";
+      throw new Error(`${action} failed: invalid JSON response (HTTP ${res.status})${hint}`);
+    }
+    return res.json as T;
+  }
+
   async ping(): Promise<PingResponse> {
     const res = await this.transport({
       url: `${this.baseUrl}/api/ping`,
@@ -88,7 +99,7 @@ export class SyncApiClient {
     if (res.status !== 200) {
       throw new Error(`Ping failed (HTTP ${res.status}): ${res.text}`);
     }
-    return res.json as PingResponse;
+    return this.requireJson<PingResponse>(res, "Ping");
   }
 
   async listVaults(): Promise<VaultSummary[]> {
@@ -105,7 +116,7 @@ export class SyncApiClient {
     if (res.status !== 200) {
       throw new Error(`List vaults failed (HTTP ${res.status}): ${res.text}`);
     }
-    const data = res.json as VaultListResponse;
+    const data = this.requireJson<VaultListResponse>(res, "List vaults");
     return {
       vaults: data.vaults ?? [],
       requireE2EE: Boolean(data.require_e2ee)
@@ -126,7 +137,7 @@ export class SyncApiClient {
     if (res.status !== 200) {
       throw new Error(`Register vault failed (HTTP ${res.status}): ${res.text}`);
     }
-    return res.json as RegisterVaultResponse;
+    return this.requireJson<RegisterVaultResponse>(res, "Register vault");
   }
 
   async disconnectVault(vaultId: string): Promise<void> {
@@ -164,7 +175,7 @@ export class SyncApiClient {
     if (res.status !== 200) {
       throw new Error(`Get manifest failed (HTTP ${res.status}): ${res.text}`);
     }
-    return res.json as RemoteManifest;
+    return this.requireJson<RemoteManifest>(res, "Get manifest");
   }
 
   async findMissingBlobs(hashes: string[]): Promise<string[]> {
@@ -233,7 +244,7 @@ export class SyncApiClient {
     if (res.status !== 200) {
       throw new Error(`Commit failed (HTTP ${res.status}): ${res.text}`);
     }
-    return res.json as CommitResponse;
+    return this.requireJson<CommitResponse>(res, "Commit");
   }
 
   async getFileHistory(path: string, limit = 30): Promise<FileHistoryResponse> {
