@@ -1,0 +1,44 @@
+# Production Multi-User Zero-Knowledge Mode: Cloudflare Tunnel + Cloudflare Access (Google OAuth).
+# Zero inbound HTTP/HTTPS ports exposed on the host VM; all traffic enters via outbound cloudflared tunnel.
+# Configure Cloudflare Access on your sync subdomain (e.g. sync.example.com) and WAF rules per docs/CLOUDFLARE_MULTIUSER_DEPLOY.md.
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: self-devices-sync-cloudflared
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set in .env}
+    depends_on:
+      - sync-server
+    restart: unless-stopped
+    networks:
+      - sync-net
+
+  sync-server:
+    image: ${SYNC_SERVER_IMAGE:-ghcr.io/kd992102/self-devices-sync-server:latest}
+    container_name: self-devices-sync-server
+    environment:
+      - LISTEN_ADDR=:8080
+      - DATA_DIR=/data
+      - AUTH_MODE=cloudflare-access
+      - CF_TEAM_DOMAIN=${CF_TEAM_DOMAIN:?CF_TEAM_DOMAIN must be set in .env}
+      - CF_ACCESS_AUD=${CF_ACCESS_AUD:?CF_ACCESS_AUD must be set in .env}
+      - ADMIN_EMAILS=${ADMIN_EMAILS:?ADMIN_EMAILS must be set in .env}
+      - ALLOWED_EMAILS=${ALLOWED_EMAILS:-}
+      - MIGRATE_DEFAULT_OWNER_EMAIL=${MIGRATE_DEFAULT_OWNER_EMAIL:-}
+      - SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN:-}
+      - REQUIRE_E2EE=${REQUIRE_E2EE:-true}
+      - DEFAULT_USER_QUOTA_MB=${DEFAULT_USER_QUOTA_MB:-3072}
+      - MAX_BLOB_BYTES=${MAX_BLOB_BYTES:-52428800}
+      - GIT_MIRROR_ENABLED=${GIT_MIRROR_ENABLED:-false}
+      - DISCONNECTED_RETENTION_DAYS=${DISCONNECTED_RETENTION_DAYS:-30}
+      - REVOKED_DEVICE_RETENTION_DAYS=${REVOKED_DEVICE_RETENTION_DAYS:-3}
+    volumes:
+      - ${DATA_HOST_DIR:-/data/self-devices-sync}:/data
+    restart: unless-stopped
+    networks:
+      - sync-net
+
+networks:
+  sync-net:
+    driver: bridge

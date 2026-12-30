@@ -40,6 +40,8 @@ flowchart LR
 ```
 
 ### Key Features
+- **Zero-Knowledge Client-Side E2EE (`aes-256-gcm`)**: Optional (or server-enforced via `REQUIRE_E2EE=true`) client-side encryption using PBKDF2-HMAC-SHA256 + HKDF-SHA256 + AES-256-GCM that encrypts **both file contents and filenames** (`enc:<HMAC>` + encrypted metadata) before upload — even the server administrator cannot read notes or filenames.
+- **Multi-User Isolation with Cloudflare Access (Google OAuth)**: Run in single-user Tailscale mode (`AUTH_MODE=token`) or isolated multi-user mode (`AUTH_MODE=cloudflare-access`) with RS256 JWKS JWT verification, per-user vault/device/blob isolation, allowlist management, and per-user storage quotas.
 - **3-Way Safe Sync Planner**: Never silently overwrites concurrent edits. Divergent changes preserve both versions using `<name> (conflict-<device>-<timestamp>).<ext>`; edit-vs-delete conflicts always preserve the edit.
 - **Embedded Web Console (`https://<server>/`)**: Single-binary admin interface to issue **3-minute, single-use 6-digit pairing codes and QR onboarding links** (`/join`), manage **per-device revocable tokens** (`sds_dev_...`), inspect vaults, and run orphan blob garbage collection.
 - **Smart Device Onboarding (`/join` & Deep Links)**:
@@ -109,14 +111,15 @@ Edit `.env`:
 
 ## Documentation & Roadmap
 
+- [Multi-User Zero-Knowledge Cloudflare Access Guide](docs/CLOUDFLARE_MULTIUSER_DEPLOY.md) (`docker-compose.cf-prod.yml`)
 - [Google Cloud Always Free Deployment Guide](docs/GCP_DEPLOY.md) (with automated [`scripts/deploy-gcp.sh`](scripts/deploy-gcp.sh))
 - [Oracle Cloud Always Free Deployment Guide](docs/OCI_DEPLOY.md)
 - [Sync Protocol Specification](docs/SYNC_PROTOCOL.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
 - [Security Policy](SECURITY.md)
 - **Roadmap**:
-  - Client-side zero-knowledge E2EE (`aes-256-gcm` via existing `BlobCodec` & `encryption` protocol field)
   - Incremental manifest queries (`?since={rev}`) for very large vaults
+  - Web Console revision history & diff viewer for plain-text vaults
   - Scheduled automatic orphan blob GC
 
 ## License

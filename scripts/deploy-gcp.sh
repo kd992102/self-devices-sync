@@ -1,27 +1,35 @@
 #!/usr/bin/env bash
 # Automated Google Cloud Always Free deployment script for self-devices-sync.
 #
-# Designed to run directly in Google Cloud Shell (zero local CLI setup) or any
-# Linux/macOS/WSL terminal with the gcloud CLI authenticated.
+# Supports two deployment modes:
+#   - tailscale  (default): Single-user private Tailnet (UDP 41641 only, zero public HTTP/HTTPS)
+#   - cloudflare          : Multi-user zero-knowledge E2EE via Cloudflare Tunnel + Cloudflare Access
+#                           (ZERO inbound firewall ports opened on GCP)
 #
 # Enforces Google Cloud Always Free Compute Engine limits by default:
 #   - Machine type:  e2-micro (non-preemptible)
 #   - Regions:       us-west1, us-central1, or us-east1 (default: us-west1-b)
 #   - Boot disk:     30GB pd-standard (Standard Persistent Disk)
 #   - Network tier:  STANDARD (200 GiB/month free internet egress per region)
-#   - Public ports:  UDP 41641 only (Tailscale P2P); zero public TCP 80/443
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # Defaults (Strictly within Google Cloud Always Free limits)
 # ---------------------------------------------------------------------------
+DEPLOY_MODE="tailscale"
 PROJECT_ID=""
 ZONE="us-west1-b"
 VM_NAME="self-devices-sync"
 TS_HOSTNAME="self-devices-sync"
 TS_AUTHKEY="${TS_AUTHKEY:-}"
 SYNC_AUTH_TOKEN="${SYNC_AUTH_TOKEN:-}"
+CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CF_TEAM_DOMAIN="${CF_TEAM_DOMAIN:-}"
+CF_ACCESS_AUD="${CF_ACCESS_AUD:-}"
+ADMIN_EMAILS="${ADMIN_EMAILS:-}"
+ALLOWED_EMAILS="${ALLOWED_EMAILS:-}"
+DEFAULT_USER_QUOTA_MB="${DEFAULT_USER_QUOTA_MB:-3072}"
 REPO_URL="https://github.com/kd992102/self-devices-sync.git"
 REPO_BRANCH="main"
 FIREWALL_RULE="allow-self-devices-sync-tailscale-udp"
@@ -59,17 +67,23 @@ usage() {
 Usage: deploy-gcp.sh [options]
 
 Deploy self-devices-sync to a Google Cloud Always Free e2-micro VM with
-Tailscale Sidecar (zero public HTTP/HTTPS ports), 2 GB swap, Docker log
-rotation, daily hot SQLite backups, and a systemd service watchdog.
+2 GB swap, Docker log rotation, daily hot SQLite backups, and a systemd
+container watchdog.
 
 Options:
+  --mode <mode>          Deployment mode: "tailscale" (default) or "cloudflare"
   --project <id>         GCP Project ID (defaults to active gcloud project)
   --zone <zone>          GCP Zone (default: us-west1-b)
                          Always Free regions: us-west1-*, us-central1-*, us-east1-*
   --vm-name <name>       Compute Engine VM name (default: self-devices-sync)
-  --ts-hostname <name>   Tailscale MagicDNS hostname (default: self-devices-sync)
+  --ts-hostname <name>   Tailscale MagicDNS hostname (tailscale mode; default: self-devices-sync)
   --ts-authkey <key>     Tailscale Auth Key (prefer hidden prompt or TS_AUTHKEY env var)
   --sync-token <token>   Master admin token (auto-generated via openssl; prefer SYNC_AUTH_TOKEN env var)
+  --cf-team-domain <d>   Cloudflare Access team domain (e.g. myteam.cloudflareaccess.com)
+  --cf-access-aud <aud>  Cloudflare Access Application AUD tag
+  --admin-emails <csv>   Comma-separated admin Google emails (cloudflare mode)
+  --allowed-emails <csv> Comma-separated member Google emails (cloudflare mode)
+  --quota-mb <num>       Default per-user storage quota in MiB (default: 3072)
   --repo-url <url>       Git repository URL (default: upstream self-devices-sync)
   --branch <branch>      Git branch to deploy (default: main)
   --allow-paid-region    Allow deploying outside Always Free US regions (incurs charges)
@@ -78,14 +92,14 @@ Options:
   -h, --help             Show this help message
 
 Examples:
-  # Interactive (recommended in Google Cloud Shell)
+  # Single-user Tailscale mode (default)
   bash deploy-gcp.sh
 
-  # Preview without creating resources
-  TS_AUTHKEY="tskey-auth-example" bash deploy-gcp.sh --project my-gcp-project --dry-run
+  # Multi-user Zero-Knowledge Cloudflare Tunnel + Access mode
+  bash deploy-gcp.sh --mode cloudflare --project my-gcp-project
 
-  # Non-interactive
-  TS_AUTHKEY="tskey-auth-..." bash deploy-gcp.sh --project my-gcp-project --zone us-west1-b -y
+  # Dry-run preview
+  bash deploy-gcp.sh --mode cloudflare --project my-gcp-project --dry-run
 EOF
 }
 
@@ -124,6 +138,11 @@ generate_token() {
 # ---------------------------------------------------------------------------
 while [ $# -gt 0 ]; do
   case "$1" in
+    --mode)
+      [ $# -ge 2 ] || die "--mode requires a value (tailscale or cloudflare)"
+      DEPLOY_MODE="$2"
+      shift 2
+      ;;
     --project)
       [ $# -ge 2 ] || die "--project requires a value"
       PROJECT_ID="$2"
@@ -152,6 +171,31 @@ while [ $# -gt 0 ]; do
     --sync-token)
       [ $# -ge 2 ] || die "--sync-token requires a value"
       SYNC_AUTH_TOKEN="$2"
+      shift 2
+      ;;
+    --cf-team-domain)
+      [ $# -ge 2 ] || die "--cf-team-domain requires a value"
+      CF_TEAM_DOMAIN="$2"
+      shift 2
+      ;;
+    --cf-access-aud)
+      [ $# -ge 2 ] || die "--cf-access-aud requires a value"
+      CF_ACCESS_AUD="$2"
+      shift 2
+      ;;
+    --admin-emails)
+      [ $# -ge 2 ] || die "--admin-emails requires a value"
+      ADMIN_EMAILS="$2"
+      shift 2
+      ;;
+    --allowed-emails)
+      [ $# -ge 2 ] || die "--allowed-emails requires a value"
+      ALLOWED_EMAILS="$2"
+      shift 2
+      ;;
+    --quota-mb)
+      [ $# -ge 2 ] || die "--quota-mb requires a value"
+      DEFAULT_USER_QUOTA_MB="$2"
       shift 2
       ;;
     --repo-url)
@@ -189,6 +233,15 @@ done
 # ---------------------------------------------------------------------------
 # Preflight checks
 # ---------------------------------------------------------------------------
+if [ "$DEPLOY_MODE" != "tailscale" ] && [ "$DEPLOY_MODE" != "cloudflare" ]; then
+  die "--mode must be 'tailscale' or 'cloudflare' (got '${DEPLOY_MODE}')"
+fi
+
+COMPOSE_FILE="docker-compose.oci-prod.yml"
+if [ "$DEPLOY_MODE" = "cloudflare" ]; then
+  COMPOSE_FILE="docker-compose.cf-prod.yml"
+fi
+
 if [ "$DRY_RUN" != "true" ]; then
   command -v gcloud >/dev/null 2>&1 || die "gcloud CLI not found. Run this script inside Google Cloud Shell (https://console.cloud.google.com/?cloudshell=true) or install the Google Cloud CLI."
 fi
@@ -204,6 +257,9 @@ if [[ ! "$REPO_URL" =~ ^https://[A-Za-z0-9._/-]+(\.git)?$ ]]; then
 fi
 if [[ ! "$REPO_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
   die "--branch '${REPO_BRANCH}' contains unsupported characters."
+fi
+if [[ ! "$DEFAULT_USER_QUOTA_MB" =~ ^[0-9]+$ ]] || [ "$DEFAULT_USER_QUOTA_MB" -lt 64 ]; then
+  die "--quota-mb must be an integer >= 64."
 fi
 
 # Validate Always Free zone guardrail
@@ -247,44 +303,83 @@ if [ "$DRY_RUN" != "true" ]; then
   [ -n "$ACTIVE_ACCOUNT" ] || die "No active gcloud account. Run 'gcloud auth login' first."
 fi
 
-# Obtain Tailscale Auth Key securely
-if [ -z "$TS_AUTHKEY" ]; then
-  if [ "$DRY_RUN" = "true" ]; then
-    TS_AUTHKEY="tskey-auth-<provided-at-runtime>"
-  else
-    printf '\nBefore continuing, ensure MagicDNS and HTTPS Certificates are enabled in Tailscale DNS settings,\n'
-    printf 'and generate an Auth Key at: https://console.tailscale.com/admin/settings/keys\n'
-    printf 'Enter Tailscale Auth Key (input hidden): ' >/dev/tty
-    read -rsp '' TS_AUTHKEY </dev/tty
-    printf '\n' >/dev/tty
-  fi
-fi
-
-if [ "$DRY_RUN" != "true" ]; then
-  if [[ ! "$TS_AUTHKEY" =~ ^tskey-auth-[A-Za-z0-9_-]+$ ]]; then
-    die "Tailscale Auth Key must start with 'tskey-auth-' and contain no spaces/newlines. Generate one at https://console.tailscale.com/admin/settings/keys."
-  fi
-fi
-
-# Generate or validate master admin token
+# Mode-specific credentials
 TOKEN_GENERATED="false"
-if [ -z "$SYNC_AUTH_TOKEN" ]; then
-  SYNC_AUTH_TOKEN="$(generate_token)"
-  TOKEN_GENERATED="true"
-elif [ "${#SYNC_AUTH_TOKEN}" -lt 24 ]; then
-  die "SYNC_AUTH_TOKEN must be at least 24 characters long."
-elif [[ "$SYNC_AUTH_TOKEN" =~ [[:space:]] ]]; then
-  die "SYNC_AUTH_TOKEN must not contain whitespace or newlines."
+if [ "$DEPLOY_MODE" = "tailscale" ]; then
+  if [ -z "$TS_AUTHKEY" ]; then
+    if [ "$DRY_RUN" = "true" ]; then
+      TS_AUTHKEY="tskey-auth-<provided-at-runtime>"
+    else
+      printf '\nBefore continuing, ensure MagicDNS and HTTPS Certificates are enabled in Tailscale DNS settings,\n'
+      printf 'and generate an Auth Key at: https://console.tailscale.com/admin/settings/keys\n'
+      printf 'Enter Tailscale Auth Key (input hidden): ' >/dev/tty
+      read -rsp '' TS_AUTHKEY </dev/tty
+      printf '\n' >/dev/tty
+    fi
+  fi
+  if [ "$DRY_RUN" != "true" ] && [[ ! "$TS_AUTHKEY" =~ ^tskey-auth-[A-Za-z0-9_-]+$ ]]; then
+    die "Tailscale Auth Key must start with 'tskey-auth-' and contain no spaces/newlines."
+  fi
+  if [ -z "$SYNC_AUTH_TOKEN" ]; then
+    SYNC_AUTH_TOKEN="$(generate_token)"
+    TOKEN_GENERATED="true"
+  elif [ "${#SYNC_AUTH_TOKEN}" -lt 24 ] || [[ "$SYNC_AUTH_TOKEN" =~ [[:space:]] ]]; then
+    die "SYNC_AUTH_TOKEN must be at least 24 characters with no whitespace."
+  fi
+else
+  # Cloudflare Tunnel + Access multi-user zero-knowledge mode
+  if [ "$DRY_RUN" = "true" ]; then
+    : "${CLOUDFLARE_TUNNEL_TOKEN:=<provided-at-runtime>}"
+    : "${CF_TEAM_DOMAIN:=your-team.cloudflareaccess.com}"
+    : "${CF_ACCESS_AUD:=<provided-at-runtime>}"
+    : "${ADMIN_EMAILS:=admin@example.com}"
+  else
+    if [ -z "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
+      printf '\nEnter Cloudflare Tunnel Token (input hidden): ' >/dev/tty
+      read -rsp '' CLOUDFLARE_TUNNEL_TOKEN </dev/tty
+      printf '\n' >/dev/tty
+    fi
+    if [ -z "$CF_TEAM_DOMAIN" ]; then
+      printf 'Enter Cloudflare Access Team Domain (e.g. myteam.cloudflareaccess.com): ' >/dev/tty
+      read -r CF_TEAM_DOMAIN </dev/tty
+    fi
+    if [ -z "$CF_ACCESS_AUD" ]; then
+      printf 'Enter Cloudflare Access Application AUD tag: ' >/dev/tty
+      read -r CF_ACCESS_AUD </dev/tty
+    fi
+    if [ -z "$ADMIN_EMAILS" ]; then
+      printf 'Enter Admin Google Email(s) (comma-separated): ' >/dev/tty
+      read -r ADMIN_EMAILS </dev/tty
+    fi
+    if [ -z "$ALLOWED_EMAILS" ]; then
+      printf 'Enter Allowed Member Google Email(s) (comma-separated, optional): ' >/dev/tty
+      read -r ALLOWED_EMAILS </dev/tty
+    fi
+
+    [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ] && [[ ! "$CLOUDFLARE_TUNNEL_TOKEN" =~ [[:space:]] ]] || die "Valid CLOUDFLARE_TUNNEL_TOKEN without whitespace is required."
+    [[ "$CF_TEAM_DOMAIN" =~ ^[a-zA-Z0-9.-]+$ ]] || die "CF_TEAM_DOMAIN must be a clean hostname (e.g. myteam.cloudflareaccess.com)."
+    [ -n "$CF_ACCESS_AUD" ] && [[ ! "$CF_ACCESS_AUD" =~ [[:space:]] ]] || die "Valid CF_ACCESS_AUD without whitespace is required."
+    [ -n "$ADMIN_EMAILS" ] && [[ ! "$ADMIN_EMAILS" =~ [[:space:]] ]] || die "Valid ADMIN_EMAILS (comma-separated, no spaces) is required."
+    if [ -n "$ALLOWED_EMAILS" ] && [[ "$ALLOWED_EMAILS" =~ [[:space:]] ]]; then
+      die "ALLOWED_EMAILS must be comma-separated with no whitespace."
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------
 # Summary & confirmation
 # ---------------------------------------------------------------------------
+FIREWALL_DESC="${FIREWALL_RULE} (UDP 41641 only; zero public HTTP/HTTPS)"
+if [ "$DEPLOY_MODE" = "cloudflare" ]; then
+  FIREWALL_DESC="NONE (100% outbound Cloudflare Tunnel; zero inbound HTTP/HTTPS/UDP ports)"
+fi
+
 cat <<EOF
 
 ========================================================================
 self-devices-sync - Google Cloud Deployment Plan
 ========================================================================
+  Deployment Mode    : ${DEPLOY_MODE} (${COMPOSE_FILE})
   GCP Project        : ${PROJECT_ID}
   Zone               : ${ZONE} (${REGION_NOTE})
   VM Name            : ${VM_NAME}
@@ -292,8 +387,7 @@ self-devices-sync - Google Cloud Deployment Plan
   OS Image           : ${IMAGE_FAMILY} (${IMAGE_PROJECT})
   Boot Disk          : ${BOOT_DISK_SIZE} ${BOOT_DISK_TYPE} (Always Free limit: 30 GB)
   Network Tier       : ${NETWORK_TIER} (200 GiB/month free egress per region)
-  Firewall Rule      : ${FIREWALL_RULE} (UDP 41641 only; zero public HTTP/HTTPS)
-  Tailscale Hostname : ${TS_HOSTNAME}
+  Firewall Rule      : ${FIREWALL_DESC}
   Repository         : ${REPO_URL} (${REPO_BRANCH})
   VM Extras          : 2 GB swap, Docker log rotation, daily SQLite hot backup,
                        15-min systemd container watchdog (no fake CPU load)
@@ -305,33 +399,33 @@ if [ "$DRY_RUN" = "true" ]; then
   cat <<EOF
 
   1) gcloud services enable compute.googleapis.com --project="${PROJECT_ID}"
+EOF
+  if [ "$DEPLOY_MODE" = "tailscale" ]; then
+    cat <<EOF
 
   2) gcloud compute firewall-rules create "${FIREWALL_RULE}" \\
-       --project="${PROJECT_ID}" \\
-       --direction=INGRESS \\
-       --priority=1000 \\
-       --network=default \\
-       --action=ALLOW \\
-       --rules=udp:41641 \\
-       --source-ranges=0.0.0.0/0 \\
-       --target-tags="${NETWORK_TAG}"
+       --project="${PROJECT_ID}" --direction=INGRESS --priority=1000 \\
+       --network=default --action=ALLOW --rules=udp:41641 \\
+       --source-ranges=0.0.0.0/0 --target-tags="${NETWORK_TAG}"
+EOF
+  else
+    cat <<EOF
+
+  2) (Skipped) No inbound firewall rules needed for Cloudflare Tunnel mode.
+EOF
+  fi
+  cat <<EOF
 
   3) gcloud compute instances create "${VM_NAME}" \\
-       --project="${PROJECT_ID}" \\
-       --zone="${ZONE}" \\
-       --machine-type="${MACHINE_TYPE}" \\
-       --provisioning-model=STANDARD \\
-       --maintenance-policy=MIGRATE \\
-       --restart-on-failure \\
-       --image-family="${IMAGE_FAMILY}" \\
-       --image-project="${IMAGE_PROJECT}" \\
-       --boot-disk-size="${BOOT_DISK_SIZE}" \\
-       --boot-disk-type="${BOOT_DISK_TYPE}" \\
-       --network-tier="${NETWORK_TIER}" \\
-       --tags="${NETWORK_TAG}"
+       --project="${PROJECT_ID}" --zone="${ZONE}" \\
+       --machine-type="${MACHINE_TYPE}" --provisioning-model=STANDARD \\
+       --maintenance-policy=MIGRATE --restart-on-failure \\
+       --image-family="${IMAGE_FAMILY}" --image-project="${IMAGE_PROJECT}" \\
+       --boot-disk-size="${BOOT_DISK_SIZE}" --boot-disk-type="${BOOT_DISK_TYPE}" \\
+       --network-tier="${NETWORK_TIER}" --tags="${NETWORK_TAG}"
 
   4) Provision VM over SSH (2 GB swap, Docker Engine, log rotation, clone repo,
-     stream .env via SSH stdin with chmod 600, start docker compose, install
+     stream .env via SSH stdin with chmod 600, start ${COMPOSE_FILE}, install
      systemd daily SQLite backup timer and 15-min container watchdog timer).
 EOF
   exit 0
@@ -356,23 +450,27 @@ log "Step 1/6: Ensuring Compute Engine API is enabled..."
 gcloud services enable compute.googleapis.com --project="${PROJECT_ID}" --quiet
 
 # ---------------------------------------------------------------------------
-# Step 2: Create Tailscale UDP 41641 Firewall Rule (idempotent)
+# Step 2: Firewall Rule (Tailscale mode only; Cloudflare mode opens zero ports)
 # ---------------------------------------------------------------------------
-log "Step 2/6: Checking firewall rule '${FIREWALL_RULE}'..."
-if gcloud compute firewall-rules describe "${FIREWALL_RULE}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  log "Firewall rule '${FIREWALL_RULE}' already exists; reusing it."
+if [ "$DEPLOY_MODE" = "tailscale" ]; then
+  log "Step 2/6: Checking firewall rule '${FIREWALL_RULE}'..."
+  if gcloud compute firewall-rules describe "${FIREWALL_RULE}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    log "Firewall rule '${FIREWALL_RULE}' already exists; reusing it."
+  else
+    gcloud compute firewall-rules create "${FIREWALL_RULE}" \
+      --project="${PROJECT_ID}" \
+      --direction=INGRESS \
+      --priority=1000 \
+      --network=default \
+      --action=ALLOW \
+      --rules=udp:41641 \
+      --source-ranges=0.0.0.0/0 \
+      --target-tags="${NETWORK_TAG}" \
+      --description="Allow Tailscale direct P2P WireGuard traffic for self-devices-sync" \
+      --quiet
+  fi
 else
-  gcloud compute firewall-rules create "${FIREWALL_RULE}" \
-    --project="${PROJECT_ID}" \
-    --direction=INGRESS \
-    --priority=1000 \
-    --network=default \
-    --action=ALLOW \
-    --rules=udp:41641 \
-    --source-ranges=0.0.0.0/0 \
-    --target-tags="${NETWORK_TAG}" \
-    --description="Allow Tailscale direct P2P WireGuard traffic for self-devices-sync" \
-    --quiet
+  log "Step 2/6: Cloudflare Tunnel mode selected — zero inbound firewall rules required."
 fi
 
 # ---------------------------------------------------------------------------
@@ -380,7 +478,7 @@ fi
 # ---------------------------------------------------------------------------
 log "Step 3/6: Checking if VM '${VM_NAME}' already exists in '${ZONE}'..."
 if gcloud compute instances describe "${VM_NAME}" --project="${PROJECT_ID}" --zone="${ZONE}" >/dev/null 2>&1; then
-  die "VM '${VM_NAME}' already exists in zone '${ZONE}'. Aborting to avoid overwriting existing vault data. Use a different --vm-name or update the existing VM via SSH."
+  die "VM '${VM_NAME}' already exists in zone '${ZONE}'. Aborting to avoid overwriting existing vault data."
 fi
 
 log "Creating Always Free VM '${VM_NAME}' (${MACHINE_TYPE}, ${BOOT_DISK_SIZE} ${BOOT_DISK_TYPE}, ${NETWORK_TIER} tier)..."
@@ -432,11 +530,12 @@ gcloud compute ssh "${VM_NAME}" \
   --project="${PROJECT_ID}" \
   --zone="${ZONE}" \
   --quiet \
-  --command="sudo bash -s -- '${REPO_URL}' '${REPO_BRANCH}'" <<'REMOTE_BOOTSTRAP'
+  --command="sudo bash -s -- '${REPO_URL}' '${REPO_BRANCH}' '${COMPOSE_FILE}'" <<'REMOTE_BOOTSTRAP'
 set -euo pipefail
 
 REPO_URL="$1"
 REPO_BRANCH="$2"
+COMPOSE_FILE="$3"
 export DEBIAN_FRONTEND=noninteractive
 
 echo "[vm] 1. Configuring 2 GB swapfile for 1 GB RAM headroom..."
@@ -535,17 +634,17 @@ WantedBy=timers.target
 UNIT
 
 echo "[vm] 8. Installing lightweight systemd container watchdog timer..."
-cat > /usr/local/bin/self-devices-sync-watchdog.sh <<'WATCHDOG_SCRIPT'
+cat > /usr/local/bin/self-devices-sync-watchdog.sh <<WATCHDOG_SCRIPT
 #!/usr/bin/env bash
 set -euo pipefail
 if [ ! -f /opt/self-devices-sync/.env ]; then
   exit 0
 fi
 systemctl is-active --quiet docker || systemctl start docker
-RUNNING="$(docker ps --filter 'name=^self-devices-sync-' --filter 'status=running' --format '{{.Names}}' | wc -l)"
-if [ "${RUNNING}" -lt 2 ]; then
+RUNNING="\$(docker ps --filter 'name=^self-devices-sync-' --filter 'status=running' --format '{{.Names}}' | wc -l)"
+if [ "\${RUNNING}" -lt 2 ]; then
   cd /opt/self-devices-sync
-  docker compose -f docker-compose.oci-prod.yml up -d
+  docker compose -f "${COMPOSE_FILE}" up -d
 fi
 WATCHDOG_SCRIPT
 chmod 750 /usr/local/bin/self-devices-sync-watchdog.sh
@@ -580,42 +679,50 @@ REMOTE_BOOTSTRAP
 # Step 6: Securely inject .env over SSH stdin & launch production stack
 # ---------------------------------------------------------------------------
 log "Step 6/6: Streaming .env securely over SSH (zero secrets in GCP metadata) and starting containers..."
-printf '%s\n' \
-  "TS_HOSTNAME=${TS_HOSTNAME}" \
-  "TS_AUTHKEY=${TS_AUTHKEY}" \
-  "SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN}" \
-  "MAX_BLOB_BYTES=52428800" \
-  "GIT_MIRROR_ENABLED=true" \
-  "GIT_MIRROR_REMOTE=" \
-  "DISCONNECTED_RETENTION_DAYS=30" \
-  "REVOKED_DEVICE_RETENTION_DAYS=3" \
-| gcloud compute ssh "${VM_NAME}" \
-    --project="${PROJECT_ID}" \
-    --zone="${ZONE}" \
-    --quiet \
-    --command="sudo bash -c 'umask 077 && cat > /opt/self-devices-sync/.env && chmod 600 /opt/self-devices-sync/.env'"
+if [ "$DEPLOY_MODE" = "tailscale" ]; then
+  printf '%s\n' \
+    "AUTH_MODE=token" \
+    "TS_HOSTNAME=${TS_HOSTNAME}" \
+    "TS_AUTHKEY=${TS_AUTHKEY}" \
+    "SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN}" \
+    "MAX_BLOB_BYTES=52428800" \
+    "GIT_MIRROR_ENABLED=true" \
+    "GIT_MIRROR_REMOTE=" \
+    "DISCONNECTED_RETENTION_DAYS=30" \
+    "REVOKED_DEVICE_RETENTION_DAYS=3" \
+  | gcloud compute ssh "${VM_NAME}" \
+      --project="${PROJECT_ID}" \
+      --zone="${ZONE}" \
+      --quiet \
+      --command="sudo bash -c 'umask 077 && cat > /opt/self-devices-sync/.env && chmod 600 /opt/self-devices-sync/.env'"
+else
+  FIRST_ADMIN="${ADMIN_EMAILS%%,*}"
+  printf '%s\n' \
+    "AUTH_MODE=cloudflare-access" \
+    "CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}" \
+    "CF_TEAM_DOMAIN=${CF_TEAM_DOMAIN}" \
+    "CF_ACCESS_AUD=${CF_ACCESS_AUD}" \
+    "ADMIN_EMAILS=${ADMIN_EMAILS}" \
+    "ALLOWED_EMAILS=${ALLOWED_EMAILS}" \
+    "MIGRATE_DEFAULT_OWNER_EMAIL=${FIRST_ADMIN}" \
+    "REQUIRE_E2EE=true" \
+    "DEFAULT_USER_QUOTA_MB=${DEFAULT_USER_QUOTA_MB}" \
+    "MAX_BLOB_BYTES=52428800" \
+    "GIT_MIRROR_ENABLED=false" \
+    "DISCONNECTED_RETENTION_DAYS=30" \
+    "REVOKED_DEVICE_RETENTION_DAYS=3" \
+  | gcloud compute ssh "${VM_NAME}" \
+      --project="${PROJECT_ID}" \
+      --zone="${ZONE}" \
+      --quiet \
+      --command="sudo bash -c 'umask 077 && cat > /opt/self-devices-sync/.env && chmod 600 /opt/self-devices-sync/.env'"
+fi
 
 gcloud compute ssh "${VM_NAME}" \
   --project="${PROJECT_ID}" \
   --zone="${ZONE}" \
   --quiet \
-  --command="sudo bash -c 'cd /opt/self-devices-sync && docker compose -f docker-compose.oci-prod.yml pull && docker compose -f docker-compose.oci-prod.yml up -d'"
-
-log "Waiting for Tailscale HTTPS endpoint and /healthz verification..."
-TAILSCALE_URL=""
-for attempt in $(seq 1 18); do
-  TAILSCALE_URL="$(gcloud compute ssh "${VM_NAME}" \
-    --project="${PROJECT_ID}" \
-    --zone="${ZONE}" \
-    --quiet \
-    --command="sudo docker exec self-devices-sync-tailscale tailscale serve status 2>/dev/null | grep -Eo 'https://[a-zA-Z0-9.-]+\.ts\.net' | head -n1 || true" 2>/dev/null | tr -d '\r' || true)"
-  if [ -n "$TAILSCALE_URL" ]; then
-    break
-  fi
-  printf '.'
-  sleep 5
-done
-printf '\n'
+  --command="sudo bash -c 'cd /opt/self-devices-sync && docker compose -f ${COMPOSE_FILE} pull && docker compose -f ${COMPOSE_FILE} up -d'"
 
 # Tighten /data/self-devices-sync ownership deterministically to the container app UID:GID
 gcloud compute ssh "${VM_NAME}" \
@@ -634,45 +741,63 @@ REMOTE_CHOWN
 # ---------------------------------------------------------------------------
 # Final Summary & Important Long-Term Operation Checklist
 # ---------------------------------------------------------------------------
-cat <<EOF
+if [ "$DEPLOY_MODE" = "tailscale" ]; then
+  log "Waiting for Tailscale HTTPS endpoint..."
+  TAILSCALE_URL=""
+  for attempt in $(seq 1 18); do
+    TAILSCALE_URL="$(gcloud compute ssh "${VM_NAME}" \
+      --project="${PROJECT_ID}" \
+      --zone="${ZONE}" \
+      --quiet \
+      --command="sudo docker exec self-devices-sync-tailscale tailscale serve status 2>/dev/null | grep -Eo 'https://[a-zA-Z0-9.-]+\.ts\.net' | head -n1 || true" 2>/dev/null | tr -d '\r' || true)"
+    if [ -n "$TAILSCALE_URL" ]; then
+      break
+    fi
+    printf '.'
+    sleep 5
+  done
+  printf '\n'
+
+  cat <<EOF
 
 ========================================================================
-Deployment Complete
+Deployment Complete (Tailscale Single-User Mode)
 ========================================================================
   Web Console URL    : ${TAILSCALE_URL:-https://${TS_HOSTNAME}.<your-tailnet>.ts.net}
   Master Admin Token : ${SYNC_AUTH_TOKEN}
 EOF
+  if [ "$TOKEN_GENERATED" = "true" ]; then
+    printf '  (Auto-generated token above - save it in your password manager now!)\n'
+  fi
+  cat <<EOF
 
-if [ "$TOKEN_GENERATED" = "true" ]; then
-  printf '  (Auto-generated token above - save it in your password manager now!)\n'
-fi
-
-cat <<EOF
-
-Next Steps:
-  1. Open the Web Console URL above in a browser connected to your Tailnet,
-     sign in with the Master Admin Token, and click "Generate Pairing Code"
-     to pair your devices via QR code or one-line installer.
-
-Important Checklist to Prevent Accidental Removal or Unexpected Charges:
+Important Checklist:
   1. Disable Tailscale Key Expiry (Prevents 180-day disconnect):
-     Open https://login.tailscale.com/admin/machines -> click "..." on
-     "${TS_HOSTNAME}" -> select "Disable key expiry".
-
-  2. Upgrade Out of GCP 90-Day Free Trial (Prevents VM Auto-Deletion):
-     Google Cloud does NOT reclaim idle Always Free e2-micro VMs. However,
-     if your account is still on the 90-day / \$300 Free Trial, you MUST
-     click "Activate / Upgrade" in Cloud Billing before day 90, otherwise
-     GCP stops and permanently deletes trial VMs 30 days after trial end.
-     Staying inside Always Free limits remains \$0/month after upgrading.
-
+     https://login.tailscale.com/admin/machines -> "..." on "${TS_HOSTNAME}" -> "Disable key expiry".
+  2. Upgrade Out of GCP 90-Day Free Trial before day 90 so GCP never deletes trial VMs.
   3. Set a \$1 Billing Budget Alert:
      https://console.cloud.google.com/billing/budgets?project=${PROJECT_ID}
-
-Useful Maintenance Commands:
-  - SSH into VM:
-      gcloud compute ssh ${VM_NAME} --project=${PROJECT_ID} --zone=${ZONE}
-  - Update sync-server later:
-      gcloud compute ssh ${VM_NAME} --project=${PROJECT_ID} --zone=${ZONE} --command="sudo bash -c 'cd /opt/self-devices-sync && git pull && docker compose -f docker-compose.oci-prod.yml pull sync-server && docker compose -f docker-compose.oci-prod.yml up -d --no-deps sync-server'"
 ========================================================================
 EOF
+else
+  cat <<EOF
+
+========================================================================
+Deployment Complete (Cloudflare Tunnel + Access Multi-User E2EE Mode)
+========================================================================
+  Mode               : cloudflare-access (REQUIRE_E2EE=true, ${DEFAULT_USER_QUOTA_MB} MiB/user)
+  Admin Email(s)     : ${ADMIN_EMAILS}
+  Compose File       : /opt/self-devices-sync/${COMPOSE_FILE}
+
+Next Steps:
+  1. Verify your Cloudflare Tunnel Public Hostname routes your sync subdomain
+     (e.g. https://sync.example.com) -> http://sync-server:8080.
+  2. Ensure Cloudflare Access + WAF rules from docs/CLOUDFLARE_MULTIUSER_DEPLOY.md
+     are scoped strictly to your sync subdomain.
+  3. Open your sync subdomain in a browser, sign in with Google, and manage users
+     or generate 8-character pairing codes for your devices.
+  4. Upgrade out of GCP 90-Day Free Trial before day 90 and set a \$1 Budget Alert:
+     https://console.cloud.google.com/billing/budgets?project=${PROJECT_ID}
+========================================================================
+EOF
+fi
