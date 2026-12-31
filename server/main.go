@@ -23,8 +23,8 @@ import (
 )
 
 // serverVersion can be overridden at build time via:
-//   go build -ldflags "-X main.serverVersion=0.3.1"
-var serverVersion = "0.3.1"
+//   go build -ldflags "-X main.serverVersion=0.4.0"
+var serverVersion = "0.4.0"
 
 const minAuthTokenLen = 24
 
@@ -281,6 +281,8 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
+	// Shutdown waits for active requests, so end the long polls instead of sitting them out.
+	srv.RegisterOnShutdown(svc.StopWaiting)
 
 	go func() {
 		log.Printf("self-devices-sync-server v%s listening on %s (auth_mode=%s, require_e2ee=%v, data_dir=%s, git_mirror=%v)",

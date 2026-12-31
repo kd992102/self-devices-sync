@@ -185,8 +185,39 @@ export class SyncApiClient {
     return res.json as GCReport;
   }
 
-  async getManifest(baseRev?: number): Promise<RemoteManifest> {
-    const query = baseRev && baseRev > 0 ? `?base_rev=${encodeURIComponent(String(baseRev))}` : "";
+  /**
+   * Waits up to waitSeconds for the vault's revision to differ from knownRev and returns the current
+   * one. Returns null when the server has no such endpoint, and -1 when the vault is gone (a normal
+   * sync then reports why).
+   */
+  async waitForChange(knownRev: number, waitSeconds: number): Promise<number | null> {
+    const res = await this.transport({
+      url: `${this.vaultBase()}/changes?known_rev=${encodeURIComponent(String(knownRev))}&wait=${encodeURIComponent(String(waitSeconds))}`,
+      method: "GET",
+      headers: this.authHeaders()
+    });
+    if (res.status === 200) {
+      const { rev } = this.requireJson<{ rev?: unknown }>(res, "Wait for changes");
+      if (typeof rev !== "number") {
+        throw new Error("Wait for changes failed: reply has no revision");
+      }
+      return rev;
+    }
+    const vaultMissing = (res.json as { error?: string } | undefined)?.error === "vault_not_found";
+    if (res.status === 410 || (res.status === 404 && vaultMissing)) return -1;
+    if (res.status === 404) return null;
+    throw new Error(`Wait for changes failed (HTTP ${res.status}): ${res.text}`);
+  }
+
+  /**
+   * knownRev lets the server leave out the file list when the vault is still at that revision
+   * (the reply then has unchanged: true). Pass it only when an empty list is acceptable.
+   */
+  async getManifest(baseRev?: number, knownRev?: number): Promise<RemoteManifest> {
+    const params: string[] = [];
+    if (baseRev && baseRev > 0) params.push(`base_rev=${encodeURIComponent(String(baseRev))}`);
+    if (knownRev && knownRev > 0) params.push(`known_rev=${encodeURIComponent(String(knownRev))}`);
+    const query = params.length > 0 ? `?${params.join("&")}` : "";
     const res = await this.transport({
       url: `${this.vaultBase()}/manifest${query}`,
       method: "GET",

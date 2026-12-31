@@ -29,6 +29,7 @@ var (
 	ErrEncryptionRequired = errors.New("end-to-end encryption (aes-256-gcm) is required by server policy")
 	ErrQuotaExceeded      = errors.New("user storage quota exceeded")
 	ErrInvalidEmail       = errors.New("invalid email address")
+	ErrShuttingDown       = errors.New("server is shutting down")
 )
 
 // ValidateVaultID allows human-friendly vault folder names (including Unicode & spaces)
@@ -94,6 +95,8 @@ type Service struct {
 
 	quotaMu       sync.Mutex
 	userDiskBytes map[string]int64
+
+	waiters *waiterHub
 }
 
 func New(blobs *blobstore.Store, meta *metastore.Store, hook PostCommitHook) *Service {
@@ -104,6 +107,7 @@ func New(blobs *blobstore.Store, meta *metastore.Store, hook PostCommitHook) *Se
 		defaultQuotaBytes: metastore.DefaultQuotaBytes,
 		gcGracePeriod:     DefaultGCGracePeriod,
 		userDiskBytes:     make(map[string]int64),
+		waiters:           newWaiterHub(),
 	}
 }
 
@@ -246,6 +250,9 @@ func (s *Service) DeleteUser(ctx context.Context, id string) error {
 	if err := s.meta.DeleteUser(ctx, id); err != nil {
 		return err
 	}
+	for _, v := range vaults {
+		s.waiters.notify(id, v.VaultID)
+	}
 	if s.hook != nil {
 		for _, v := range vaults {
 			s.hook.OnDeleteVault(id, v.VaultID)
@@ -314,7 +321,13 @@ func (s *Service) DisconnectVaultForUser(ctx context.Context, ownerUserID, vault
 	if retention <= 0 {
 		retention = 30 * 24 * time.Hour
 	}
-	return s.meta.DisconnectVaultForUser(ctx, normalizeOwner(ownerUserID), vaultID, retention)
+	owner := normalizeOwner(ownerUserID)
+	summary, err := s.meta.DisconnectVaultForUser(ctx, owner, vaultID, retention)
+	if err != nil {
+		return nil, err
+	}
+	s.waiters.notify(owner, vaultID)
+	return summary, nil
 }
 
 func (s *Service) PurgeVault(ctx context.Context, vaultID string) error {
@@ -329,6 +342,7 @@ func (s *Service) PurgeVaultForUser(ctx context.Context, ownerUserID, vaultID st
 	if err := s.meta.PurgeVaultForUser(ctx, owner, vaultID); err != nil {
 		return err
 	}
+	s.waiters.notify(owner, vaultID)
 	if s.hook != nil {
 		s.hook.OnDeleteVault(owner, vaultID)
 	}
@@ -365,10 +379,55 @@ func (s *Service) GetManifest(ctx context.Context, vaultID string) (*metastore.M
 }
 
 func (s *Service) GetManifestForUser(ctx context.Context, ownerUserID, vaultID string) (*metastore.Manifest, error) {
+	return s.GetManifestIfChangedForUser(ctx, ownerUserID, vaultID, 0)
+}
+
+// GetManifestIfChangedForUser omits the file list when the vault is still at knownRev (0 = always include it).
+func (s *Service) GetManifestIfChangedForUser(ctx context.Context, ownerUserID, vaultID string, knownRev int64) (*metastore.Manifest, error) {
 	if !ValidateVaultID(vaultID) {
 		return nil, ErrInvalidVault
 	}
-	return s.meta.GetManifestForUser(ctx, normalizeOwner(ownerUserID), vaultID)
+	return s.meta.GetManifestIfChangedForUser(ctx, normalizeOwner(ownerUserID), vaultID, knownRev)
+}
+
+// WaitForRevisionForUser returns the vault's revision as soon as it differs from knownRev, or the
+// unchanged revision once maxWait has passed. It holds no lock and no database connection while
+// waiting, so any number of idle devices can wait without slowing down syncs.
+func (s *Service) WaitForRevisionForUser(ctx context.Context, ownerUserID, vaultID string, knownRev int64, maxWait time.Duration) (int64, error) {
+	if !ValidateVaultID(vaultID) {
+		return 0, ErrInvalidVault
+	}
+	owner := normalizeOwner(ownerUserID)
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	for {
+		// Subscribe before reading the revision, so a commit in between cannot be missed.
+		changed, release := s.waiters.subscribe(owner, vaultID)
+		rev, err := s.meta.GetVaultRevForUser(ctx, owner, vaultID)
+		if err != nil || rev != knownRev {
+			release()
+			return rev, err
+		}
+		select {
+		case <-changed:
+			release()
+		case <-timer.C:
+			release()
+			return rev, nil
+		case <-ctx.Done():
+			release()
+			return 0, ctx.Err()
+		case <-s.waiters.stopped:
+			release()
+			return 0, ErrShuttingDown
+		}
+	}
+}
+
+// StopWaiting ends all current and future waits, so long polls cannot hold up a server shutdown.
+func (s *Service) StopWaiting() {
+	s.waiters.stop()
 }
 
 func (s *Service) GetRevisionCreatedAtForUser(ctx context.Context, ownerUserID, vaultID string, rev int64) (string, error) {
@@ -546,6 +605,7 @@ func (s *Service) Commit(ctx context.Context, in metastore.CommitInput) (*metast
 	if err != nil {
 		return nil, err
 	}
+	s.waiters.notify(in.OwnerUserID, in.VaultID)
 
 	if s.hook != nil {
 		changesCopy := make([]metastore.Change, len(normalized))

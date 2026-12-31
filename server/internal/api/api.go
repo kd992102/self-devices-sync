@@ -139,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 	deviceMux.HandleFunc("POST /api/vaults", s.handleRegisterVault)
 	deviceMux.HandleFunc("DELETE /api/vaults/{vault}", s.handleDisconnectVault)
 	deviceMux.HandleFunc("GET /api/vaults/{vault}/manifest", s.handleGetManifest)
+	deviceMux.HandleFunc("GET /api/vaults/{vault}/changes", s.handleWaitForChange)
 	deviceMux.HandleFunc("POST /api/vaults/{vault}/blobs/missing", s.handleMissingBlobs)
 	deviceMux.HandleFunc("PUT /api/vaults/{vault}/blobs/{hash}", s.handlePutBlob)
 	deviceMux.HandleFunc("GET /api/vaults/{vault}/blobs/{hash}", s.handleGetBlob)
@@ -992,7 +993,12 @@ func (s *Server) handlePurgeVault(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 	p := principalFrom(r.Context())
 	vault := r.PathValue("vault")
-	m, err := s.svc.GetManifestForUser(r.Context(), p.UserID, vault)
+	// known_rev is an optimization hint only: anything unusable falls back to the full manifest.
+	knownRev, parseErr := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("known_rev")), 10, 64)
+	if parseErr != nil || knownRev < 0 {
+		knownRev = 0
+	}
+	m, err := s.svc.GetManifestIfChangedForUser(r.Context(), p.UserID, vault, knownRev)
 	if err != nil {
 		switch {
 		case errors.Is(err, syncsvc.ErrInvalidVault):
@@ -1007,6 +1013,7 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.MaxBlobBytes = s.svc.MaxBlobBytes()
+	m.LongPollSeconds = int(maxLongPoll / time.Second)
 	if rawBaseRev := strings.TrimSpace(r.URL.Query().Get("base_rev")); rawBaseRev != "" {
 		if baseRev, parseErr := strconv.ParseInt(rawBaseRev, 10, 64); parseErr == nil && baseRev > 0 {
 			if createdAt, revErr := s.svc.GetRevisionCreatedAtForUser(r.Context(), p.UserID, vault, baseRev); revErr == nil {
@@ -1015,6 +1022,52 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, m)
+}
+
+// maxLongPoll stays well below the idle timeouts of common reverse proxies (60 s for nginx, 100 s for Cloudflare).
+const maxLongPoll = 25 * time.Second
+
+// handleWaitForChange answers as soon as the vault's revision differs from known_rev, or after the
+// requested wait. It reports only the revision; clients then run a normal sync.
+func (s *Server) handleWaitForChange(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	knownRev, err := strconv.ParseInt(query.Get("known_rev"), 10, 64)
+	if err != nil || knownRev < 0 {
+		writeError(w, http.StatusBadRequest, "known_rev must be a non-negative integer")
+		return
+	}
+	wait := maxLongPoll
+	if raw := query.Get("wait"); raw != "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds < 0 {
+			writeError(w, http.StatusBadRequest, "wait must be a non-negative number of seconds")
+			return
+		}
+		if seconds < int(maxLongPoll/time.Second) {
+			wait = time.Duration(seconds) * time.Second
+		}
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	rev, err := s.svc.WaitForRevisionForUser(r.Context(), principalFrom(r.Context()).UserID, r.PathValue("vault"), knownRev, wait)
+	if err != nil {
+		switch {
+		case r.Context().Err() != nil:
+			// The client went away; nobody is left to read a reply.
+		case errors.Is(err, syncsvc.ErrInvalidVault):
+			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, metastore.ErrVaultDisconnected):
+			writeError(w, http.StatusGone, "vault_disconnected")
+		case errors.Is(err, metastore.ErrNotFound):
+			writeError(w, http.StatusNotFound, "vault_not_found")
+		case errors.Is(err, syncsvc.ErrShuttingDown):
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rev": rev, "changed": rev != knownRev})
 }
 
 func (s *Server) handleMissingBlobs(w http.ResponseWriter, r *http.Request) {

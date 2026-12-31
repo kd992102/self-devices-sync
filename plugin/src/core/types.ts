@@ -23,6 +23,10 @@ export interface RemoteManifest {
   updated_at: string;
   base_rev_created_at?: string;
   max_blob_bytes?: number;
+  /** Longest wait the server's /changes endpoint accepts; missing on servers without long polling. */
+  long_poll_seconds?: number;
+  /** Set when rev equals the requested known_rev; files is then empty and must not be planned against. */
+  unchanged?: boolean;
   files: RemoteFileEntry[];
 }
 
@@ -180,6 +184,8 @@ export interface PluginSettings {
   autoSyncOnEdit: boolean;
   debounceSeconds: number;
   pollIntervalSeconds: number;
+  /** Keep a request open so changes from other devices arrive within seconds. */
+  instantUpdates: boolean;
 }
 
 export interface HashCacheEntry {

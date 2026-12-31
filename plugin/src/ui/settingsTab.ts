@@ -79,6 +79,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
       this.plugin.data.state.allowPlaintext = true;
     }
     await this.plugin.savePluginData();
+    this.plugin.restartWatcher();
     await this.plugin.triggerSync(true);
     await this.fetchRemoteVaults(true);
     this.display();
@@ -149,6 +150,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
             };
             this.plugin.engine.clearCryptoCache();
             await this.plugin.savePluginData();
+            this.plugin.restartWatcher();
             new Notice("Disconnected from remote vault. Local files are untouched.");
             this.display();
           })
@@ -705,6 +707,19 @@ export class SelfSyncSettingTab extends PluginSettingTab {
             await this.plugin.savePluginData();
             this.plugin.resetPollTimer();
           }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Instant updates from other devices")
+      .setDesc(
+        "Keep a connection to the server open so changes arrive within seconds instead of at the next poll. Needs a server that supports it and a poll interval above 0. On mobile, only while Obsidian is on screen."
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(s.instantUpdates).onChange(async (val) => {
+          s.instantUpdates = val;
+          await this.plugin.savePluginData();
+          this.plugin.restartWatcher();
         })
       );
 
