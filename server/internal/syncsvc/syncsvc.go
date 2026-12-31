@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -79,12 +80,20 @@ type PostCommitHook interface {
 	OnDeleteVault(ownerUserID, vaultID string)
 }
 
+const DefaultGCGracePeriod = 24 * time.Hour
+
 type Service struct {
 	blobs             *blobstore.Store
 	meta              *metastore.Store
 	hook              PostCommitHook
 	requireE2EE       bool
 	defaultQuotaBytes int64
+
+	gcMu          sync.RWMutex
+	gcGracePeriod time.Duration
+
+	quotaMu       sync.Mutex
+	userDiskBytes map[string]int64
 }
 
 func New(blobs *blobstore.Store, meta *metastore.Store, hook PostCommitHook) *Service {
@@ -93,7 +102,31 @@ func New(blobs *blobstore.Store, meta *metastore.Store, hook PostCommitHook) *Se
 		meta:              meta,
 		hook:              hook,
 		defaultQuotaBytes: metastore.DefaultQuotaBytes,
+		gcGracePeriod:     DefaultGCGracePeriod,
+		userDiskBytes:     make(map[string]int64),
 	}
+}
+
+func (s *Service) SetGCGracePeriod(d time.Duration) {
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+	s.gcGracePeriod = d
+}
+
+func (s *Service) MaxBlobBytes() int64 {
+	return s.blobs.MaxBytes()
+}
+
+func (s *Service) getOrLoadUserDiskBytesLocked(owner string) (int64, error) {
+	if used, ok := s.userDiskBytes[owner]; ok {
+		return used, nil
+	}
+	used, err := s.blobs.UserDiskBytes(owner)
+	if err != nil {
+		return 0, err
+	}
+	s.userDiskBytes[owner] = used
+	return used, nil
 }
 
 func (s *Service) SetRequireE2EE(required bool) {
@@ -219,6 +252,9 @@ func (s *Service) DeleteUser(ctx context.Context, id string) error {
 		}
 	}
 	_ = s.blobs.DeleteOwnerDir(id)
+	s.quotaMu.Lock()
+	delete(s.userDiskBytes, id)
+	s.quotaMu.Unlock()
 	return nil
 }
 
@@ -348,6 +384,9 @@ func (s *Service) FindMissingBlobs(hashes []string) ([]string, error) {
 
 func (s *Service) FindMissingBlobsForUser(ownerUserID string, hashes []string) ([]string, error) {
 	owner := normalizeOwner(ownerUserID)
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
+
 	seen := make(map[string]struct{}, len(hashes))
 	missing := make([]string, 0)
 	for _, h := range hashes {
@@ -360,6 +399,10 @@ func (s *Service) FindMissingBlobsForUser(ownerUserID string, hashes []string) (
 		seen[h] = struct{}{}
 		if !s.blobs.HasForUser(owner, h) {
 			missing = append(missing, h)
+		} else {
+			// Refresh mtime so an older unreferenced blob that is about to be committed
+			// cannot be deleted by concurrent or imminent GC.
+			_ = s.blobs.TouchForUser(owner, h)
 		}
 	}
 	return missing, nil
@@ -371,8 +414,10 @@ func (s *Service) PutBlob(hash string, r io.Reader) (int64, bool, error) {
 
 func (s *Service) PutBlobForUser(ctx context.Context, ownerUserID, hash string, r io.Reader) (int64, bool, error) {
 	owner := normalizeOwner(ownerUserID)
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
 
-	// Check user quota before writing a new blob.
+	// Check user quota using the per-user cached counter (avoids O(N^2) directory scans).
 	var quota int64
 	if u, err := s.meta.GetUserByID(ctx, owner); err == nil && u.QuotaBytes > 0 {
 		quota = u.QuotaBytes
@@ -380,22 +425,34 @@ func (s *Service) PutBlobForUser(ctx context.Context, ownerUserID, hash string, 
 
 	alreadyExists := s.blobs.HasForUser(owner, hash)
 	if !alreadyExists && quota > 0 {
-		used, err := s.blobs.UserDiskBytes(owner)
+		s.quotaMu.Lock()
+		used, err := s.getOrLoadUserDiskBytesLocked(owner)
+		s.quotaMu.Unlock()
 		if err == nil && used >= quota {
 			return 0, false, ErrQuotaExceeded
 		}
 	}
 
-	rawSize, _, existed, err := s.blobs.PutForUser(owner, hash, r)
+	rawSize, diskBytes, existed, err := s.blobs.PutForUser(owner, hash, r)
 	if err != nil {
 		return 0, false, err
 	}
-	if !existed && quota > 0 {
-		usedAfter, uErr := s.blobs.UserDiskBytes(owner)
-		if uErr == nil && usedAfter > quota {
-			_ = s.blobs.DeleteForUser(owner, hash)
-			return 0, false, ErrQuotaExceeded
+	if !existed {
+		s.quotaMu.Lock()
+		if quota > 0 {
+			used, uErr := s.getOrLoadUserDiskBytesLocked(owner)
+			if uErr == nil && used+diskBytes > quota {
+				_ = s.blobs.DeleteForUser(owner, hash)
+				s.quotaMu.Unlock()
+				return 0, false, ErrQuotaExceeded
+			}
+			if uErr == nil {
+				s.userDiskBytes[owner] = used + diskBytes
+			}
+		} else if used, ok := s.userDiskBytes[owner]; ok {
+			s.userDiskBytes[owner] = used + diskBytes
 		}
+		s.quotaMu.Unlock()
 	}
 	return rawSize, existed, nil
 }
@@ -420,16 +477,20 @@ func (s *Service) Commit(ctx context.Context, in metastore.CommitInput) (*metast
 	seenPaths := make(map[string]struct{}, len(in.Changes))
 	normalized := make([]metastore.Change, len(in.Changes))
 
+	s.gcMu.RLock()
 	for i, ch := range in.Changes {
 		if err := ValidatePath(ch.Path); err != nil {
+			s.gcMu.RUnlock()
 			return nil, fmt.Errorf("%w: %q", err, ch.Path)
 		}
 		if _, dup := seenPaths[ch.Path]; dup {
+			s.gcMu.RUnlock()
 			return nil, fmt.Errorf("%w: %q", ErrDuplicatePath, ch.Path)
 		}
 		seenPaths[ch.Path] = struct{}{}
 
 		if !ValidateEncryption(ch.Encryption) {
+			s.gcMu.RUnlock()
 			return nil, fmt.Errorf("%w: %q", ErrInvalidEncryption, ch.Encryption)
 		}
 		if ch.Encryption == "" {
@@ -439,18 +500,22 @@ func (s *Service) Commit(ctx context.Context, in metastore.CommitInput) (*metast
 		switch ch.Op {
 		case "upsert":
 			if s.requireE2EE && ch.Encryption != "aes-256-gcm" {
+				s.gcMu.RUnlock()
 				return nil, ErrEncryptionRequired
 			}
 			if !blobstore.ValidateHash(ch.Hash) {
+				s.gcMu.RUnlock()
 				return nil, fmt.Errorf("%w: invalid hash for %q", ErrInvalidChange, ch.Path)
 			}
 			if !s.blobs.HasForUser(in.OwnerUserID, ch.Hash) {
+				s.gcMu.RUnlock()
 				return nil, fmt.Errorf("%w: %s (%s)", ErrMissingBlob, ch.Hash, ch.Path)
 			}
 		case "delete":
 			ch.Hash = ""
 			ch.Size = 0
 		default:
+			s.gcMu.RUnlock()
 			return nil, fmt.Errorf("%w: unsupported op %q", ErrInvalidChange, ch.Op)
 		}
 
@@ -459,6 +524,7 @@ func (s *Service) Commit(ctx context.Context, in metastore.CommitInput) (*metast
 
 	in.Changes = normalized
 	res, err := s.meta.Commit(ctx, in)
+	s.gcMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -520,15 +586,26 @@ func (s *Service) GetFileHistoryForUser(ctx context.Context, ownerUserID, vaultI
 }
 
 type GCReport struct {
-	DryRun     bool  `json:"dry_run"`
-	Scanned    int   `json:"scanned"`
-	Referenced int   `json:"referenced"`
-	Deleted    int   `json:"deleted"`
-	FreedBytes int64 `json:"freed_bytes"`
+	DryRun        bool  `json:"dry_run"`
+	Scanned       int   `json:"scanned"`
+	Referenced    int   `json:"referenced"`
+	Deleted       int   `json:"deleted"`
+	SkippedRecent int   `json:"skipped_recent"`
+	FreedBytes    int64 `json:"freed_bytes"`
 }
 
-// GarbageCollectBlobs removes on-disk blobs that are no longer referenced by any revision across any owner.
+// GarbageCollectBlobs removes on-disk blobs that are no longer referenced by any revision across any owner,
+// respecting the configured grace period to avoid deleting blobs from in-flight uploads.
 func (s *Service) GarbageCollectBlobs(ctx context.Context, dryRun bool) (*GCReport, error) {
+	return s.GarbageCollectBlobsWithOptions(ctx, dryRun, false)
+}
+
+// GarbageCollectBlobsWithOptions runs blob GC under an exclusive lock against commits/uploads.
+// When force is true, the mtime grace period is bypassed (safe for immediate manual reclaim when no uploads are in flight).
+func (s *Service) GarbageCollectBlobsWithOptions(ctx context.Context, dryRun bool, force bool) (*GCReport, error) {
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+
 	referenced, err := s.meta.AllReferencedBlobs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("query referenced blobs: %w", err)
@@ -538,6 +615,10 @@ func (s *Service) GarbageCollectBlobs(ctx context.Context, dryRun bool) (*GCRepo
 		return nil, fmt.Errorf("list blobs: %w", err)
 	}
 
+	applyGrace := !force && s.gcGracePeriod > 0
+	cutoff := time.Now().Add(-s.gcGracePeriod)
+	reconciledUsage := make(map[string]int64)
+
 	report := &GCReport{
 		DryRun:     dryRun,
 		Scanned:    len(allBlobs),
@@ -546,6 +627,12 @@ func (s *Service) GarbageCollectBlobs(ctx context.Context, dryRun bool) (*GCRepo
 	for _, b := range allBlobs {
 		key := metastore.OwnerBlobKey{OwnerUserID: b.OwnerID, Hash: b.Hash}
 		if _, ok := referenced[key]; ok {
+			reconciledUsage[b.OwnerID] += b.DiskBytes
+			continue
+		}
+		if applyGrace && !b.ModTime.IsZero() && b.ModTime.After(cutoff) {
+			report.SkippedRecent++
+			reconciledUsage[b.OwnerID] += b.DiskBytes
 			continue
 		}
 		if !dryRun {
@@ -555,6 +642,12 @@ func (s *Service) GarbageCollectBlobs(ctx context.Context, dryRun bool) (*GCRepo
 		}
 		report.Deleted++
 		report.FreedBytes += b.DiskBytes
+	}
+
+	if !dryRun {
+		s.quotaMu.Lock()
+		s.userDiskBytes = reconciledUsage
+		s.quotaMu.Unlock()
 	}
 	return report, nil
 }

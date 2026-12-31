@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 const DefaultOwnerID = "default"
@@ -36,6 +38,11 @@ type Store struct {
 	root     string
 	tmpDir   string
 	maxBytes int64
+	renameMu sync.Mutex
+}
+
+func (s *Store) MaxBytes() int64 {
+	return s.maxBytes
 }
 
 func New(root string, maxBytes int64) (*Store, error) {
@@ -89,6 +96,23 @@ func (s *Store) HasForUser(ownerID, hash string) bool {
 	}
 	info, statErr := os.Stat(s.blobPath(owner, hash))
 	return statErr == nil && !info.IsDir()
+}
+
+// TouchForUser updates a blob's modification timestamp so active uploads or
+// blobs/missing checks reset the GC grace-period clock.
+func (s *Store) TouchForUser(ownerID, hash string) error {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return err
+	}
+	if !ValidateHash(hash) {
+		return ErrInvalidHash
+	}
+	now := time.Now()
+	if err := os.Chtimes(s.blobPath(owner, hash), now, now); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // Put streams r into the default owner's CAS store.
@@ -155,7 +179,12 @@ func (s *Store) PutForUser(ownerID, expectedHash string, r io.Reader) (rawSize i
 	}
 
 	dst := s.blobPath(owner, expectedHash)
+	s.renameMu.Lock()
+	defer s.renameMu.Unlock()
+
 	if existingInfo, err := os.Stat(dst); err == nil {
+		now := time.Now()
+		_ = os.Chtimes(dst, now, now)
 		return n, existingInfo.Size(), true, nil
 	}
 
@@ -264,6 +293,7 @@ type BlobInfo struct {
 	OwnerID   string
 	Hash      string
 	DiskBytes int64
+	ModTime   time.Time
 }
 
 // ListForUser enumerates all persisted blobs owned by ownerID.
@@ -308,6 +338,7 @@ func (s *Store) ListForUser(ownerID string) ([]BlobInfo, error) {
 			OwnerID:   owner,
 			Hash:      hash,
 			DiskBytes: info.Size(),
+			ModTime:   info.ModTime(),
 		})
 		return nil
 	})

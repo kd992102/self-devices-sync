@@ -31,6 +31,7 @@ export interface SyncRunSummary {
   localScanned: number;
   localSkipped: number;
   oversizedFiles: string[];
+  serverMaxBlobBytes?: number;
   remoteActive: number;
   uploaded: number;
   downloaded: number;
@@ -70,7 +71,7 @@ export function createObsidianTransport() {
 
 export class ObsidianSyncEngine {
   private syncing = false;
-  private applyingRemote = false;
+  private applyingPaths = new Set<string>();
   private recentlyApplied = new Map<string, number>();
   private localDirty = true;
   private cryptoCache: { cacheKey: string; session: VaultCryptoSession } | null = null;
@@ -89,6 +90,10 @@ export class ObsidianSyncEngine {
 
   isSyncing(): boolean {
     return this.syncing;
+  }
+
+  isLocalDirty(): boolean {
+    return this.localDirty;
   }
 
   markLocalDirty(): void {
@@ -122,10 +127,10 @@ export class ObsidianSyncEngine {
   }
 
   shouldIgnoreVaultEvent(rawPath: string): boolean {
-    if (this.applyingRemote) {
+    const path = normalizePath(rawPath);
+    if (this.applyingPaths.has(path)) {
       return true;
     }
-    const path = normalizePath(rawPath);
     const ts = this.recentlyApplied.get(path);
     if (ts && Date.now() - ts < 2500) {
       return true;
@@ -151,11 +156,12 @@ export class ObsidianSyncEngine {
     );
   }
 
-  private buildFilterOptions(s: PluginSettings): SyncFilterOptions {
+  private buildFilterOptions(s: PluginSettings, maxBlobBytes?: number): SyncFilterOptions {
     return {
       syncNonTextFiles: s.syncNonTextFiles,
       syncObsidianConfig: s.syncObsidianConfig,
       maxNonTextBytes: Math.max(1, s.maxNonTextMB) * 1024 * 1024,
+      maxBlobBytes,
       customIgnorePatterns: s.customIgnorePatterns,
       pluginId: this.pluginId,
       configDir: normalizePath(this.app.vault.configDir || ".obsidian")
@@ -185,38 +191,49 @@ export class ObsidianSyncEngine {
     copy.set(bytes);
 
     await this.ensureParentDirs(adapter, norm);
+    this.applyingPaths.add(norm);
     this.markRecentlyApplied(norm);
-
-    const isDotPath = norm.startsWith(".") || norm.includes("/.");
-    if (!isDotPath) {
-      const existing = this.app.vault.getAbstractFileByPath(norm);
-      if (existing instanceof TFile) {
-        await this.app.vault.modifyBinary(existing, copy.buffer);
+    try {
+      const isDotPath = norm.startsWith(".") || norm.includes("/.");
+      if (!isDotPath) {
+        const existing = this.app.vault.getAbstractFileByPath(norm);
+        if (existing instanceof TFile) {
+          await this.app.vault.modifyBinary(existing, copy.buffer);
+          return;
+        }
+        await this.app.vault.createBinary(norm, copy.buffer);
         return;
       }
-      await this.app.vault.createBinary(norm, copy.buffer);
-      return;
+      await adapter.writeBinary(norm, copy.buffer);
+    } finally {
+      this.applyingPaths.delete(norm);
+      this.markRecentlyApplied(norm);
     }
-    await adapter.writeBinary(norm, copy.buffer);
   }
 
   private async deleteVaultFile(filePath: string): Promise<void> {
     const norm = normalizePath(filePath);
+    this.applyingPaths.add(norm);
     this.markRecentlyApplied(norm);
-    const existing = this.app.vault.getAbstractFileByPath(norm);
-    if (existing instanceof TFile) {
-      const fm = this.app.fileManager as unknown as {
-        trashFile?: (file: TFile) => Promise<void>;
-      };
-      if (typeof fm?.trashFile === "function") {
-        await fm.trashFile(existing);
-      } else {
-        await this.app.vault.trash(existing, false);
+    try {
+      const existing = this.app.vault.getAbstractFileByPath(norm);
+      if (existing instanceof TFile) {
+        const fm = this.app.fileManager as unknown as {
+          trashFile?: (file: TFile) => Promise<void>;
+        };
+        if (typeof fm?.trashFile === "function") {
+          await fm.trashFile(existing);
+        } else {
+          await this.app.vault.trash(existing, false);
+        }
+        return;
       }
-      return;
-    }
-    if (await this.app.vault.adapter.exists(norm)) {
-      await this.app.vault.adapter.remove(norm);
+      if (await this.app.vault.adapter.exists(norm)) {
+        await this.app.vault.adapter.remove(norm);
+      }
+    } finally {
+      this.applyingPaths.delete(norm);
+      this.markRecentlyApplied(norm);
     }
   }
 
@@ -257,7 +274,8 @@ export class ObsidianSyncEngine {
    */
   private async scanLocalFiles(
     settings: PluginSettings,
-    state: SyncState
+    state: SyncState,
+    effectiveMaxBlobBytes?: number
   ): Promise<{
     snapshots: Record<string, LocalFileSnapshot>;
     plainBytesByPath: Map<string, Uint8Array>;
@@ -267,7 +285,7 @@ export class ObsidianSyncEngine {
     cacheUpdated: boolean;
   }> {
     const adapter = this.app.vault.adapter;
-    const filterOpts = this.buildFilterOptions(settings);
+    const filterOpts = this.buildFilterOptions(settings, effectiveMaxBlobBytes);
     const plainCodec = new PlainBlobCodec();
     const snapshots: Record<string, LocalFileSnapshot> = {};
     const plainBytesByPath = new Map<string, Uint8Array>();
@@ -286,7 +304,7 @@ export class ObsidianSyncEngine {
       const decision = evaluateSyncFilter(path, size, filterOpts);
       if (!decision.include) {
         skippedCount++;
-        if (decision.reason === "non-text-too-large") {
+        if (decision.reason === "non-text-too-large" || decision.reason === "exceeds-server-limit") {
           excludedLocalPaths.add(path);
           oversizedFiles.push(path);
         }
@@ -397,7 +415,6 @@ export class ObsidianSyncEngine {
     const state = this.getState();
     const client = this.buildClient();
     const plainCodec = new PlainBlobCodec();
-    const filterOpts = this.buildFilterOptions(settings);
 
     const remoteManifest = await client.getManifest(state.baseRev);
     if (state.vaultUid && remoteManifest.vault_uid && state.vaultUid !== remoteManifest.vault_uid) {
@@ -451,6 +468,18 @@ export class ObsidianSyncEngine {
         ? this.unlockVaultSession(remoteManifest.kdf_salt ?? "", remoteManifest.key_check ?? "")
         : null;
 
+    const serverMaxBlobBytes =
+      remoteManifest.max_blob_bytes && remoteManifest.max_blob_bytes > 0
+        ? remoteManifest.max_blob_bytes
+        : undefined;
+    const effectiveMaxBlobBytes =
+      serverMaxBlobBytes !== undefined
+        ? cryptoSession
+          ? Math.max(1, serverMaxBlobBytes - BLOB_OVERHEAD_BYTES)
+          : serverMaxBlobBytes
+        : undefined;
+    const activeFilterOpts = this.buildFilterOptions(settings, effectiveMaxBlobBytes);
+
     // Zero-disk-I/O fast path for idle background polls
     if (
       !forceFullScan &&
@@ -464,6 +493,7 @@ export class ObsidianSyncEngine {
         localScanned: trackedCount,
         localSkipped: this.lastSummary?.localSkipped ?? 0,
         oversizedFiles: this.lastSummary?.oversizedFiles ?? [],
+        serverMaxBlobBytes,
         remoteActive: trackedCount,
         uploaded: 0,
         downloaded: 0,
@@ -475,6 +505,11 @@ export class ObsidianSyncEngine {
       };
     }
 
+    // Clear localDirty BEFORE scanning so any user edit that arrives while this sync
+    // is in flight re-sets localDirty=true and is picked up on the next pass.
+    this.localDirty = false;
+
+    try {
     // Unpack remote manifest into plaintext-keyed entries for 3-way planner
     const remoteMap: Record<string, RemoteFileEntry> = {};
     const remoteWireHashByPath = new Map<string, string>();
@@ -511,7 +546,7 @@ export class ObsidianSyncEngine {
           ? Math.max(0, f.size - BLOB_OVERHEAD_BYTES)
           : f.size;
 
-      const decision = evaluateSyncFilter(plainPath, effectiveSize, filterOpts);
+      const decision = evaluateSyncFilter(plainPath, effectiveSize, activeFilterOpts);
       if (!decision.include) {
         continue;
       }
@@ -532,7 +567,7 @@ export class ObsidianSyncEngine {
       oversizedFiles,
       skippedCount,
       cacheUpdated
-    } = await this.scanLocalFiles(settings, state);
+    } = await this.scanLocalFiles(settings, state, effectiveMaxBlobBytes);
     const plan = planSync(
       state.baseManifest,
       localMap,
@@ -573,82 +608,79 @@ export class ObsidianSyncEngine {
     };
 
     // 1. Apply remote changes locally (downloads, conflicts, local deletes)
-    this.applyingRemote = true;
-    try {
-      for (const c of plan.conflicts) {
-        // Download and verify remote payload FIRST so the local TOCTOU window is minimal.
-        const wireHash = remoteWireHashByPath.get(c.path) ?? c.remote.hash;
-        const remotePayload = await client.downloadBlob(wireHash);
-        const { plain: plainRemote, plainHash: remotePlainHash } =
-          await decodeAndVerifyRemoteBlob(c.remote, remotePayload);
+    // Per-path suppression is handled strictly inside writeVaultFile/deleteVaultFile so
+    // concurrent edits to unrelated notes are never ignored during network downloads.
+    for (const c of plan.conflicts) {
+      // Download and verify remote payload FIRST so the local TOCTOU window is minimal.
+      const wireHash = remoteWireHashByPath.get(c.path) ?? c.remote.hash;
+      const remotePayload = await client.downloadBlob(wireHash);
+      const { plain: plainRemote, plainHash: remotePlainHash } =
+        await decodeAndVerifyRemoteBlob(c.remote, remotePayload);
 
-        if (await this.hasLocalFileChangedSinceScan(c.path, c.local)) {
-          deferredPaths.add(c.path);
-          continue;
-        }
-
-        const localRaw = await this.readFreshPlainBytes(c.path);
-        await this.writeVaultFile(c.conflictCopyPath, localRaw);
-
-        const conflictPlainHash = await plainCodec.hashBytes(localRaw);
-        plainBytesByPath.set(c.conflictCopyPath, localRaw);
-        const nowMs = Date.now();
-        state.hashCache[c.conflictCopyPath] = {
-          mtimeMs: nowMs,
-          size: localRaw.byteLength,
-          hash: conflictPlainHash
-        };
-        conflictUploads.push({
-          path: c.conflictCopyPath,
-          hash: conflictPlainHash,
-          size: localRaw.byteLength,
-          mtimeMs: nowMs,
-          isText: c.local.isText
-        });
-
-        await this.writeVaultFile(c.path, plainRemote);
-        const newStat = await this.app.vault.adapter.stat(c.path);
-        state.hashCache[c.path] = {
-          mtimeMs: newStat?.mtime ?? Date.now(),
-          size: newStat?.size ?? plainRemote.byteLength,
-          hash: remotePlainHash
-        };
-        appliedConflicts++;
-        appliedDownloads++;
+      if (await this.hasLocalFileChangedSinceScan(c.path, c.local)) {
+        deferredPaths.add(c.path);
+        continue;
       }
 
-      await runWithConcurrency(plan.downloads, 4, async (entry) => {
-        const wireHash = remoteWireHashByPath.get(entry.path) ?? entry.hash;
-        const payload = await client.downloadBlob(wireHash);
-        const { plain, plainHash } = await decodeAndVerifyRemoteBlob(entry, payload);
+      const localRaw = await this.readFreshPlainBytes(c.path);
+      await this.writeVaultFile(c.conflictCopyPath, localRaw);
 
-        // Re-check local stat right before writing to avoid overwriting concurrent local edits.
-        if (await this.hasLocalFileChangedSinceScan(entry.path, localMap[entry.path])) {
-          deferredPaths.add(entry.path);
-          return;
-        }
-
-        await this.writeVaultFile(entry.path, plain);
-        const newStat = await this.app.vault.adapter.stat(entry.path);
-        state.hashCache[entry.path] = {
-          mtimeMs: newStat?.mtime ?? Date.now(),
-          size: newStat?.size ?? plain.byteLength,
-          hash: plainHash
-        };
-        appliedDownloads++;
+      const conflictPlainHash = await plainCodec.hashBytes(localRaw);
+      plainBytesByPath.set(c.conflictCopyPath, localRaw);
+      const nowMs = Date.now();
+      state.hashCache[c.conflictCopyPath] = {
+        mtimeMs: nowMs,
+        size: localRaw.byteLength,
+        hash: conflictPlainHash
+      };
+      conflictUploads.push({
+        path: c.conflictCopyPath,
+        hash: conflictPlainHash,
+        size: localRaw.byteLength,
+        mtimeMs: nowMs,
+        isText: c.local.isText
       });
 
-      for (const delPath of plan.deleteLocal) {
-        if (await this.hasLocalFileChangedSinceScan(delPath, localMap[delPath])) {
-          deferredPaths.add(delPath);
-          continue;
-        }
-        await this.deleteVaultFile(delPath);
-        delete state.hashCache[delPath];
-        appliedDeletes++;
+      await this.writeVaultFile(c.path, plainRemote);
+      const newStat = await this.app.vault.adapter.stat(c.path);
+      state.hashCache[c.path] = {
+        mtimeMs: newStat?.mtime ?? Date.now(),
+        size: newStat?.size ?? plainRemote.byteLength,
+        hash: remotePlainHash
+      };
+      appliedConflicts++;
+      appliedDownloads++;
+    }
+
+    await runWithConcurrency(plan.downloads, 4, async (entry) => {
+      const wireHash = remoteWireHashByPath.get(entry.path) ?? entry.hash;
+      const payload = await client.downloadBlob(wireHash);
+      const { plain, plainHash } = await decodeAndVerifyRemoteBlob(entry, payload);
+
+      // Re-check local stat right before writing to avoid overwriting concurrent local edits.
+      if (await this.hasLocalFileChangedSinceScan(entry.path, localMap[entry.path])) {
+        deferredPaths.add(entry.path);
+        return;
       }
-    } finally {
-      this.applyingRemote = false;
+
+      await this.writeVaultFile(entry.path, plain);
+      const newStat = await this.app.vault.adapter.stat(entry.path);
+      state.hashCache[entry.path] = {
+        mtimeMs: newStat?.mtime ?? Date.now(),
+        size: newStat?.size ?? plain.byteLength,
+        hash: plainHash
+      };
+      appliedDownloads++;
+    });
+
+    for (const delPath of plan.deleteLocal) {
+      if (await this.hasLocalFileChangedSinceScan(delPath, localMap[delPath])) {
+        deferredPaths.add(delPath);
+        continue;
+      }
+      await this.deleteVaultFile(delPath);
+      delete state.hashCache[delPath];
+      appliedDeletes++;
     }
 
     // 2. Prepare wire blobs (encrypting locally if E2EE vault) & commit
@@ -848,13 +880,16 @@ export class ObsidianSyncEngine {
       await this.persist();
     }
 
-    this.localDirty = deferredPaths.size > 0;
+    if (deferredPaths.size > 0) {
+      this.localDirty = true;
+    }
 
     return {
       rev: finalRev,
       localScanned: Object.keys(localMap).length,
       localSkipped: skippedCount,
       oversizedFiles,
+      serverMaxBlobBytes,
       remoteActive,
       uploaded: allUploads.length,
       downloaded: appliedDownloads,
@@ -864,6 +899,10 @@ export class ObsidianSyncEngine {
       deferredLocalEdits: deferredPaths.size,
       noop
     };
+    } catch (err) {
+      this.localDirty = true;
+      throw err;
+    }
   }
 
   /**
@@ -900,14 +939,8 @@ export class ObsidianSyncEngine {
 
   async restoreFileVersion(path: string, hash: string, encryption: EncryptionMode): Promise<void> {
     const plain = await this.downloadAndDecryptBlob(hash, encryption);
-
-    this.applyingRemote = true;
-    try {
-      await this.writeVaultFile(path, plain);
-    } finally {
-      this.applyingRemote = false;
-    }
-
+    await this.writeVaultFile(path, plain);
+    this.markLocalDirty();
     await this.syncNow();
   }
 }

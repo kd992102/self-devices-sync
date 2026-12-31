@@ -115,10 +115,13 @@ class FakeSyncServer {
   public kdfSalt = "";
   public keyCheck = "";
   public rev = 0;
+  public maxBlobBytes = 50 * 1024 * 1024;
   public revCreatedAt = new Map<number, string>();
   public files = new Map<string, RemoteFileEntry>();
   public blobs = new Map<string, Uint8Array>();
   public onBeforeDownload?: (hash: string) => Promise<void> | void;
+  public onBeforeUpload?: (hash: string, bytes: Uint8Array) => Promise<void> | void;
+  public onBeforeCommit?: (baseRev: number) => Promise<void> | void;
 
   transport = async (req: HttpRequestOptions): Promise<HttpResponse> => {
     const url = new URL(req.url);
@@ -142,6 +145,7 @@ class FakeSyncServer {
         rev: this.rev,
         updated_at: this.revCreatedAt.get(this.rev) ?? "2026-12-30T00:00:00Z",
         base_rev_created_at: baseRevParam > 0 ? this.revCreatedAt.get(baseRevParam) : undefined,
+        max_blob_bytes: this.maxBlobBytes,
         files: Array.from(this.files.values())
       };
       return jsonRes(200, manifest);
@@ -158,6 +162,12 @@ class FakeSyncServer {
       const hash = blobMatch[1];
       if (req.method === "PUT") {
         const bytes = new Uint8Array((req.body as ArrayBuffer).slice(0));
+        if (this.onBeforeUpload) {
+          await this.onBeforeUpload(hash, bytes);
+        }
+        if (bytes.byteLength > this.maxBlobBytes) {
+          return jsonRes(413, { error: "blob exceeds maximum allowed size" });
+        }
         this.blobs.set(hash, bytes);
         return jsonRes(200, { hash, size: bytes.byteLength, existed: false });
       }
@@ -190,6 +200,9 @@ class FakeSyncServer {
           is_text: boolean;
         }>;
       };
+      if (this.onBeforeCommit) {
+        await this.onBeforeCommit(body.base_rev);
+      }
       if (body.base_rev !== this.rev) {
         return jsonRes(409, { error: "revision conflict", latest_rev: this.rev, base_rev: body.base_rev });
       }
@@ -486,5 +499,157 @@ describe("ObsidianSyncEngine Batch 1 security & P0 data safety", () => {
     const conflictFile = Array.from(fakeApp.files.keys()).find((p) => p.includes("(conflict-dev-a-"));
     expect(conflictFile).toBeTruthy();
     expect(fakeApp.getText(conflictFile!)).toBe("local-edit-during-download");
+  });
+
+  it("Issue #4: preserves localDirty for unrelated edits made during sync and uploads on next pass", async () => {
+    const { fakeApp, server, engine } = makeHarness();
+
+    fakeApp.putFile("a.md", "a-v1");
+    fakeApp.putFile("b.md", "b-v1");
+    await engine.syncNow(true);
+    expect(engine.isLocalDirty()).toBe(false);
+
+    // Remote device modifies a.md
+    const remoteA = new TextEncoder().encode("a-remote-v2");
+    const hashA = await new PlainBlobCodec().hashBytes(remoteA);
+    server.blobs.set(hashA, remoteA);
+    server.rev = 2;
+    server.revCreatedAt.set(2, "2026-12-30T00:00:02Z");
+    server.files.set("a.md", {
+      path: "a.md",
+      hash: hashA,
+      size: remoteA.byteLength,
+      mtime_ms: 5000,
+      deleted: false,
+      encryption: "none",
+      is_text: true,
+      updated_rev: 2
+    });
+
+    // While downloading a.md, user edits UNRELATED file b.md -> shouldIgnoreVaultEvent must NOT swallow it!
+    server.onBeforeDownload = () => {
+      expect(engine.shouldIgnoreVaultEvent("b.md")).toBe(false);
+      fakeApp.putFile("b.md", "b-edited-during-sync");
+      engine.markLocalDirty();
+    };
+
+    await engine.syncNow(false);
+    expect(fakeApp.getText("a.md")).toBe("a-remote-v2");
+    // localDirty must remain true because b.md was edited after scan started
+    expect(engine.isLocalDirty()).toBe(true);
+
+    // Next background sync (forceFullScan=false) must NOT hit fast-path noop; it uploads b.md!
+    server.onBeforeDownload = undefined;
+    const res2 = await engine.syncNow(false);
+    expect(res2.noop).toBe(false);
+    expect(res2.uploaded).toBe(1);
+    expect(engine.isLocalDirty()).toBe(false);
+    expect(server.rev).toBe(3);
+  });
+
+  it("Issue #5: recovers cleanly from mid-upload and mid-commit network failures without duplicates or conflicts", async () => {
+    const passphrase = "correct-horse-battery-staple";
+    const params = createNewVaultCryptoParams(passphrase);
+    const { fakeApp, server, engine } = makeHarness({
+      encryptionMode: "aes-256-gcm",
+      encryptionPassphrase: passphrase
+    });
+    server.encryptionMode = "aes-256-gcm";
+    server.kdfSalt = params.kdf_salt;
+    server.keyCheck = params.key_check;
+
+    fakeApp.putFile("journal.md", "day 1");
+    await engine.syncNow(true);
+    expect(server.rev).toBe(1);
+
+    // Disconnect mid-upload
+    fakeApp.putFile("journal.md", "day 1 + day 2");
+    engine.markLocalDirty();
+    let failUploadOnce = true;
+    server.onBeforeUpload = () => {
+      if (failUploadOnce) {
+        failUploadOnce = false;
+        throw new Error("network connection reset");
+      }
+    };
+    await expect(engine.syncNow(false)).rejects.toThrow("network connection reset");
+    expect(engine.isLocalDirty()).toBe(true);
+
+    // Disconnect mid-commit on next attempt
+    server.onBeforeUpload = undefined;
+    let failCommitOnce = true;
+    server.onBeforeCommit = () => {
+      if (failCommitOnce) {
+        failCommitOnce = false;
+        throw new Error("gateway timeout");
+      }
+    };
+    await expect(engine.syncNow(false)).rejects.toThrow("gateway timeout");
+    expect(engine.isLocalDirty()).toBe(true);
+
+    // Third attempt succeeds cleanly with zero conflict copies
+    server.onBeforeCommit = undefined;
+    const res = await engine.syncNow(false);
+    expect(res.uploaded).toBe(1);
+    expect(res.conflicts).toBe(0);
+    expect(server.rev).toBe(2);
+    expect(Array.from(fakeApp.files.keys())).toEqual(["journal.md"]);
+  });
+
+  it("Issue #5: retries automatically on 409 revision conflict and converges", async () => {
+    const { fakeApp, server, engine } = makeHarness();
+
+    fakeApp.putFile("mine.md", "local-note");
+    await engine.syncNow(true);
+    expect(server.rev).toBe(1);
+
+    fakeApp.putFile("mine.md", "local-note-v2");
+    let injectedPeerCommit = false;
+    server.onBeforeCommit = async () => {
+      if (injectedPeerCommit) return;
+      injectedPeerCommit = true;
+      // Another device commits peer.md right before our commit -> triggers 409!
+      const peerBytes = new TextEncoder().encode("peer-note");
+      const peerHash = await new PlainBlobCodec().hashBytes(peerBytes);
+      server.blobs.set(peerHash, peerBytes);
+      server.rev = 2;
+      server.revCreatedAt.set(2, "2026-12-30T00:00:02Z");
+      server.files.set("peer.md", {
+        path: "peer.md",
+        hash: peerHash,
+        size: peerBytes.byteLength,
+        mtime_ms: 4000,
+        deleted: false,
+        encryption: "none",
+        is_text: true,
+        updated_rev: 2
+      });
+    };
+
+    const res = await engine.syncNow(true);
+    expect(res.rev).toBe(3);
+    expect(res.uploaded).toBe(1);
+    expect(res.downloaded).toBe(1);
+    expect(res.conflicts).toBe(0);
+    expect(fakeApp.getText("peer.md")).toBe("peer-note");
+    expect(fakeApp.getText("mine.md")).toBe("local-note-v2");
+  });
+
+  it("Issue #9: skips a single oversized text file exceeding server max_blob_bytes without blocking the vault", async () => {
+    const { fakeApp, server, engine } = makeHarness();
+    server.maxBlobBytes = 1024; // 1 KB server limit
+
+    fakeApp.putFile("normal.md", "small note");
+    fakeApp.putFile("huge.csv", "x".repeat(2048)); // exceeds 1 KB server limit
+
+    const res = await engine.syncNow(true);
+    expect(res.uploaded).toBe(1);
+    expect(res.oversizedFiles).toEqual(["huge.csv"]);
+    expect(res.serverMaxBlobBytes).toBe(1024);
+    expect(server.rev).toBe(1);
+    expect(server.files.has("normal.md")).toBe(true);
+    expect(server.files.has("huge.csv")).toBe(false);
+    // Local oversized file remains untouched
+    expect(fakeApp.files.has("huge.csv")).toBe(true);
   });
 });

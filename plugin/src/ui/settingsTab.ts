@@ -106,6 +106,9 @@ export class SelfSyncSettingTab extends PluginSettingTab {
         text: "Register this device using a 6-digit code or pairing ticket below. Once connected, all remote vaults on the server will appear here."
       });
     } else {
+      const lastSyncText = this.plugin.data.state.lastSyncAt
+        ? ` | last synced ${this.plugin.data.state.lastSyncAt}`
+        : "";
       const headerSetting = new Setting(containerEl)
         .setName(
           s.vaultId
@@ -117,7 +120,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
             ? "Loading remote vault list from server..."
             : this.loadError
               ? `Connection error: ${this.loadError}`
-              : `${this.remoteVaults.length} vault(s) available on server. Select one to sync with local folder "${localVaultName}".`
+              : `${this.remoteVaults.length} vault(s) available on server. Select one to sync with local folder "${localVaultName}".${lastSyncText}`
         )
         .addButton((btn) =>
           btn.setButtonText("Refresh").onClick(async () => {
@@ -171,10 +174,14 @@ export class SelfSyncSettingTab extends PluginSettingTab {
 
       const oversized = this.plugin.engine.lastSummary?.oversizedFiles ?? [];
       if (oversized.length > 0) {
+        const srvBytes = this.plugin.engine.lastSummary?.serverMaxBlobBytes;
+        const limitLabel = srvBytes
+          ? `${s.maxNonTextMB} MB attachment / ${Math.round((srvBytes / (1024 * 1024)) * 10) / 10} MB server limit`
+          : `${s.maxNonTextMB} MB limit`;
         new Setting(containerEl)
-          .setName(`Skipped oversized attachments (${oversized.length})`)
+          .setName(`Skipped oversized files (${oversized.length})`)
           .setDesc(
-            `Exceeded ${s.maxNonTextMB} MB limit (kept locally, not deleted on server): ${oversized.slice(0, 5).join(", ")}${oversized.length > 5 ? ` (+${oversized.length - 5} more)` : ""}`
+            `Exceeded ${limitLabel} (kept locally, not deleted on server): ${oversized.slice(0, 5).join(", ")}${oversized.length > 5 ? ` (+${oversized.length - 5} more)` : ""}`
           );
       }
 

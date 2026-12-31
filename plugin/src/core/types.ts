@@ -22,6 +22,7 @@ export interface RemoteManifest {
   rev: number;
   updated_at: string;
   base_rev_created_at?: string;
+  max_blob_bytes?: number;
   files: RemoteFileEntry[];
 }
 
@@ -57,6 +58,7 @@ export interface PingResponse {
   server_time: string;
   git_mirror_enabled: boolean;
   require_e2ee?: boolean;
+  max_blob_bytes?: number;
   auth_mode?: string;
   user_email?: string;
 }
@@ -112,6 +114,7 @@ export interface GCReport {
   scanned: number;
   referenced: number;
   deleted: number;
+  skipped_recent?: number;
   freed_bytes: number;
 }
 
@@ -156,6 +159,7 @@ export interface SyncFilterOptions {
   syncNonTextFiles: boolean;
   syncObsidianConfig: boolean;
   maxNonTextBytes: number;
+  maxBlobBytes?: number;
   customIgnorePatterns: string[];
   textExtensions?: string[];
   pluginId?: string;
