@@ -129,3 +129,86 @@ func TestSafeJoinRejectsGitMetadataPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestGitMirrorMultiVaultRemoteBranches(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available in test environment")
+	}
+
+	root := t.TempDir()
+	remoteBare := filepath.Join(root, "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteBare).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v (%s)", err, string(out))
+	}
+
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+
+	m, err := New(Config{
+		RootDir:    filepath.Join(root, "git-mirror"),
+		RemoteURL:  remoteBare,
+		BranchMode: BranchModePerVault,
+	}, bs)
+	if err != nil {
+		t.Fatalf("gitmirror.New: %v", err)
+	}
+
+	// Put blobs for default owner and a second user (usr_bob)
+	h1 := putBlob(t, bs, "vault A content")
+	h2 := putBlob(t, bs, "vault B content")
+	bobContent := []byte("bob vault A content")
+	bobSum := sha256.Sum256(bobContent)
+	hBob := hex.EncodeToString(bobSum[:])
+	if _, _, _, err := bs.PutForUser("usr_bob", hBob, bytes.NewReader(bobContent)); err != nil {
+		t.Fatalf("PutForUser bob: %v", err)
+	}
+
+	m.OnCommit(syncsvc.CommitEvent{
+		OwnerUserID: blobstore.DefaultOwnerID,
+		VaultID:     "Notes",
+		Rev:         1,
+		DeviceID:    "dev-1",
+		Changes:     []metastore.Change{{Path: "a.md", Op: "upsert", Hash: h1, Encryption: "none", IsText: true}},
+	})
+	m.OnCommit(syncsvc.CommitEvent{
+		OwnerUserID: blobstore.DefaultOwnerID,
+		VaultID:     "我的工作筆記",
+		Rev:         1,
+		DeviceID:    "dev-1",
+		Changes:     []metastore.Change{{Path: "b.md", Op: "upsert", Hash: h2, Encryption: "none", IsText: true}},
+	})
+	m.OnCommit(syncsvc.CommitEvent{
+		OwnerUserID: "usr_bob",
+		VaultID:     "Notes",
+		Rev:         1,
+		DeviceID:    "bob-1",
+		Changes:     []metastore.Change{{Path: "bob.md", Op: "upsert", Hash: hBob, Encryption: "none", IsText: true}},
+	})
+	m.Close()
+
+	statuses := m.PushStatuses()
+	if len(statuses) != 3 {
+		t.Fatalf("expected 3 push statuses, got %+v", statuses)
+	}
+	seenBranches := map[string]bool{}
+	for _, st := range statuses {
+		if !st.Ok {
+			t.Fatalf("expected successful push for %s/%s (branch %s), got error: %s", st.OwnerUserID, st.VaultID, st.Branch, st.Error)
+		}
+		if seenBranches[st.Branch] {
+			t.Fatalf("duplicate branch name detected: %s", st.Branch)
+		}
+		seenBranches[st.Branch] = true
+	}
+
+	out, err := exec.Command("git", "--git-dir", remoteBare, "for-each-ref", "--format=%(refname:short)", "refs/heads").CombinedOutput()
+	if err != nil {
+		t.Fatalf("for-each-ref failed: %v (%s)", err, string(out))
+	}
+	branches := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(branches) != 3 {
+		t.Fatalf("expected 3 distinct branches in bare remote, got %d: %v", len(branches), branches)
+	}
+}

@@ -1,74 +1,121 @@
-# Obsidian Sync Protocol v1
+# Self Devices Sync Protocol
 
-本文件為 Go Sync Server 與 Obsidian Plugin 之間的唯一契約（Contract）。兩端各自開發與測試皆以此規格為準。
+This document is the authoritative contract between `self-devices-sync-server` (Go) and the `self-devices-sync` Obsidian plugin (TypeScript). Both server and client implementations and test suites follow this specification.
 
-## 1. 通用約定
+## 1. General Conventions
 
-- **驗證**：除 `GET /healthz` 外，所有 `/api/*` 皆須帶 `Authorization: Bearer <SYNC_AUTH_TOKEN>`。
-- **Vault ID**：`{vault}` 支援一般 Vault 資料夾名稱（含中文、英數、空格、`-`、`_`，上限 100 字元；禁止 `/`、`\`、`..`、`.` 開頭與控制字元），預設自動帶入本機資料夾名稱。
-- **路徑格式**：POSIX 相對路徑，使用 `/`，禁止以 `/` 開頭、禁止包含 `..` 或 `\0`，採 UTF-8 NFC 正規化。
-- **雜湊（Hash）**：64 碼小寫十六進位 `SHA-256`，對應上傳至 Blob Store 的實際 payload 位元組（`encryption: "none"` 時即明文 SHA-256；未來 `encryption: "aes-256-gcm"` 時為密文 SHA-256）。
-- **E2EE 預留欄位**：`encryption` 目前支援 `"none"`，預留 `"aes-256-gcm"`；若為加密 blob，Server 端 Git Mirror 自動跳過該檔案（不將密文寫進純文字 Git 歷史）。
-- **衝突命名規則（Client 端執行）**：
-  - 檔案有副檔名：`<dir>/<name> (conflict-<device>-<YYYYMMDD-HHmmss>).<ext>`
-  - 無副檔名：`<dir>/<name> (conflict-<device>-<YYYYMMDD-HHmmss>)`
+### Authentication Modes (`AUTH_MODE`)
+- **`token` (Single-User Default)**:
+  - `GET /healthz` and `POST /api/pair/claim` are public (rate-limited).
+  - `/api/ping` and `/api/vaults/*` accept either a per-device bearer token (`Authorization: Bearer sds_dev_<64-hex>`) or the master `SYNC_AUTH_TOKEN`.
+  - `/api/me/*` and `/api/admin/*` require the master `SYNC_AUTH_TOKEN`.
+- **`cloudflare-access` (Multi-User Zero-Knowledge Mode)**:
+  - `/api/me/*` and `/api/admin/*` cryptographically verify Cloudflare Access's `Cf-Access-Jwt-Assertion` RS256 JWT (`iss`, `aud`, `exp`, `nbf`, `email`) against Cloudflare's JWKS endpoint and enforce the server's SQLite user allowlist and role (`admin` vs `member`).
+  - `/api/ping` and `/api/vaults/*` authenticate via per-device bearer tokens (`Authorization: Bearer sds_dev_<64-hex>`) and strictly scope all data to the owning `user_id`.
+  - Unauthenticated local plugin installers (`/plugin/*`, `/install.ps1`, `/install.sh`) are disabled (`404 Not Found`), and `/healthz` omits version metadata.
 
-## 2. REST API 端點
+### Identifiers, Paths, and Hashes
+- **Vault ID (`{vault}`)**: Human-friendly vault folder name (supports Unicode and spaces; max 100 runes; forbids `/`, `\`, leading `.`, `..`, leading/trailing whitespace, and control characters). Scoped per user `(owner_user_id, vault_id)`.
+- **Vault UID (`vault_uid`)**: Server-generated 128-bit random hex identifier rotated whenever a vault is disconnected and re-registered, preventing stale clients from silently re-syncing against a recreated vault.
+- **File Paths**: POSIX relative paths using `/`, UTF-8 NFC normalized, max 1024 bytes, forbidding leading/trailing `/`, `\`, `\0`, `.`, `..`, and any case-insensitive `.git` segment.
+- **Content Hash (`hash`)**: 64-char lowercase hex SHA-256 of the exact wire payload stored in the per-user content-addressed store (plaintext SHA-256 when `encryption: "none"`, ciphertext SHA-256 when `encryption: "aes-256-gcm"`).
+- **Conflict Copy Naming (Client-Side)**:
+  - With extension: `<dir>/<name> (conflict-<device>-<YYYYMMDD-HHmmss>).<ext>`
+  - Without extension: `<dir>/<name> (conflict-<device>-<YYYYMMDD-HHmmss>)`
 
-### 2.1 健康檢查與連線測試
-- `GET /healthz`（免驗證）
-  - `200 OK`：`{ "status": "ok", "version": "0.2.0", "time": "2026-12-29T02:20:00Z" }`
+### Zero-Knowledge End-to-End Encryption (`aes-256-gcm`)
+- **Key Derivation (Client-Only)**:
+  - New vaults (`v0.3.0+`): `kdf_salt` uses the versioned format `v2:pbkdf2-sha256:600000:<base64-32-byte-salt>` (OWASP 600,000 iterations via async WebCrypto PBKDF2-HMAC-SHA256 with yielding pure-JS fallback).
+  - Legacy vaults (`v0.2.0`): plain base64 32-byte `kdf_salt` defaults to 210,000 iterations for seamless backward compatibility.
+  - Clients enforce minimum iteration floors (`600,000` for `v2`, `210,000` for legacy) and pin `encryption_mode`, `kdf_salt`, and `key_check` locally on first sync to reject server-initiated downgrade or parameter substitution attacks.
+  - Subkeys are derived with `HKDF-SHA256` (`contentKey`, `pathKey`, `metaKey`, `checkKey`).
+- **Key Verification**: `key_check = hex(HMAC-SHA256(checkKey, "self-devices-sync-key-check-v1"))`.
+- **Wire Blob Framing**: `[0x01][12-byte random IV][AES-256-GCM ciphertext + 16-byte tag]` (29-byte overhead).
+- **Opaque Paths & Encrypted Metadata**:
+  - Server stores `path = "enc:" + hex(HMAC-SHA256(pathKey, normalizedPlainPath))`.
+  - `enc_meta` is base64-encoded AES-256-GCM framed JSON `{"p": "<plainPath>", "h": "<plaintextSha256>"}` (encrypted with `metaKey`).
+  - Clients verify `encryptPathId(meta.p) === entry.path` and re-compute `SHA-256(decryptedPlaintext) === meta.h` before writing any file to disk.
+- **Git Mirror Interaction**: Server-side Git Mirror automatically skips all `aes-256-gcm` entries and binary files.
+
+---
+
+## 2. REST API Endpoints
+
+### 2.1 Health, Connectivity & Pairing
+- `GET /healthz` (unauthenticated)
+  - `token` mode: `{ "status": "ok", "version": "0.3.0", "time": "..." }`
+  - `cloudflare-access` mode: `{ "status": "ok" }`
+- `POST /api/pair/claim` (unauthenticated, rate-limited)
+  - Request: `{ "code": "482915", "device_name": "Work Laptop", "platform": "win" }` (6 digits in `token` mode; 8-char Crockford-like uppercase code in `cloudflare-access` mode)
+  - `200 OK`: `{ "device": { ... }, "auth_token": "sds_dev_...", "server_version": "0.3.0", "require_e2ee": true }`
 - `GET /api/ping`
-  - `200 OK`：`{ "ok": true, "message": "pong", "version": "0.2.0", "server_time": "...", "git_mirror_enabled": true }`
-- `GET /api/vaults`
-  - `200 OK`：`{ "vaults": [ { "vault_id": "MyNotes", "latest_rev": 3, "updated_at": "2026-12-29T02:20:00Z" } ] }`
+  - `200 OK`: `{ "ok": true, "message": "pong", "version": "0.3.0", "server_time": "...", "git_mirror_enabled": false, "require_e2ee": true, "max_blob_bytes": 52428800, "auth_mode": "cloudflare-access", "user_email": "user@example.com" }`
 
-### 2.2 取得最新 Manifest
-- `GET /api/vaults/{vault}/manifest`
-- `200 OK`：
+### 2.2 Vault Discovery & Registration
+- `GET /api/vaults`
+  - `200 OK`: `{ "vaults": [ { "vault_id": "MyNotes", "vault_uid": "...", "status": "active", "encryption_mode": "aes-256-gcm", "kdf_salt": "...", "key_check": "...", "latest_rev": 3, "file_count": 42, "last_device_id": "win-ab12", "updated_at": "..." } ], "require_e2ee": true }`
+- `POST /api/vaults`
+  - Request: `{ "vault_id": "MyNotes", "encryption_mode": "aes-256-gcm", "kdf_salt": "v2:pbkdf2-sha256:600000:...", "key_check": "..." }`
+  - `200 OK`: `{ "vault": { ... }, "resumed_git_archive": false }`
+  - `400 Bad Request`: Invalid vault ID, missing `kdf_salt`/`key_check`, or `REQUIRE_E2EE=true` violated.
+- `DELETE /api/vaults/{vault}`
+  - Marks the vault `disconnected` (sync stops with `410 Gone`; archive retained for `DISCONNECTED_RETENTION_DAYS`, default 30 days).
+
+### 2.3 Manifest & Rollback Detection
+- `GET /api/vaults/{vault}/manifest?base_rev={N}`
+  - `200 OK`:
 ```json
 {
-  "vault": "default",
+  "vault": "MyNotes",
+  "vault_uid": "a1b2c3d4e5f6...",
+  "encryption_mode": "aes-256-gcm",
+  "kdf_salt": "v2:pbkdf2-sha256:600000:...",
+  "key_check": "9f86d081...",
   "rev": 3,
-  "updated_at": "2026-12-29T02:20:00Z",
+  "updated_at": "2026-12-31T00:00:00Z",
+  "base_rev_created_at": "2026-12-30T23:55:00Z",
+  "max_blob_bytes": 52428800,
   "files": [
     {
-      "path": "Notes/hello.md",
-      "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "size": 1234,
+      "path": "enc:...",
+      "hash": "e3b0c442...",
+      "size": 1263,
       "mtime_ms": 1735438800000,
       "deleted": false,
-      "encryption": "none",
-      "is_text": true,
+      "encryption": "aes-256-gcm",
+      "enc_meta": "AQ...",
+      "is_text": false,
       "updated_rev": 3
     }
   ]
 }
 ```
-> 尚未建立過任何 commit 的 Vault 會回傳 `rev: 0` 與 `files: []`。
+  - `404 Not Found`: Vault does not exist.
+  - `410 Gone`: Vault was disconnected on the server (`{"error": "vault_disconnected"}`).
+  - Clients halt sync with a rollback warning if `manifest.rev < local.baseRev` or `base_rev_created_at` diverges from the locally recorded timestamp.
 
-### 2.3 批次查詢缺少的 Blobs
+### 2.4 Blobs (Per-User Isolated CAS)
 - `POST /api/vaults/{vault}/blobs/missing`
-- Request：`{ "hashes": ["<sha256>", ...] }`
-- `200 OK`：`{ "missing": ["<sha256>", ...] }`
-
-### 2.4 上傳 / 下載單一 Blob
+  - Request: `{ "hashes": ["<sha256>", ...] }`
+  - `200 OK`: `{ "missing": ["<sha256>", ...] }` (existing hits refresh blob `mtime` for GC grace-period safety).
 - `PUT /api/vaults/{vault}/blobs/{hash}`
-  - Request Body：原始位元組串流（上限預設 50 MB，可由 `MAX_BLOB_BYTES` 調整）
-  - Server 重新計算 SHA-256 校驗；不符回 `400 Bad Request`
-  - `200 OK`：`{ "hash": "<sha256>", "size": 1234, "existed": false }`
+  - Request Body: Raw bytes (limit `MAX_BLOB_BYTES`, default 50 MiB). Server verifies SHA-256 and stores gzip-compressed under the owning user's isolated directory.
+  - `200 OK`: `{ "hash": "<sha256>", "size": 1263, "existed": false }`
+  - `400 Bad Request`: Invalid hash or SHA-256 mismatch.
+  - `413 Payload Too Large`: Exceeds `MAX_BLOB_BYTES`.
+  - `507 Insufficient Storage`: Exceeds the user's configured storage quota (`quota_bytes`).
 - `GET /api/vaults/{vault}/blobs/{hash}`
-  - `200 OK`：原始位元組串流（`Content-Type: application/octet-stream`、`Cache-Control: public, max-age=31536000, immutable`、`ETag: "<hash>"`）
-  - 不存在回 `404 Not Found`
+  - `200 OK`: Raw bytes (`Content-Type: application/octet-stream`, `Cache-Control: private, max-age=31536000, immutable`, `ETag: "<hash>"`).
+  - `404 Not Found`: Blob missing or belongs to another user.
 
-### 2.5 提交新版本（樂觀鎖 Commit）
+### 2.5 Optimistic-Lock Commit
 - `POST /api/vaults/{vault}/commit`
-- Request：
+  - Request:
 ```json
 {
   "base_rev": 3,
-  "device_id": "win-laptop-1",
-  "message": "sync 2 files",
+  "device_id": "win-ab12",
+  "message": "+1 upsert, -1 delete",
   "changes": [
     {
       "path": "Notes/hello.md",
@@ -82,34 +129,47 @@
     {
       "path": "Notes/old.md",
       "op": "delete",
-      "mtime_ms": 1735438901000
+      "mtime_ms": 1735438901000,
+      "encryption": "none",
+      "is_text": true
     }
   ]
 }
 ```
-- `200 OK`：`{ "vault": "default", "rev": 4, "created_at": "...", "applied": 2 }`
-- `409 Conflict`（當 `base_rev != latest_rev`）：
-  `{ "error": "revision conflict", "latest_rev": 4, "base_rev": 3 }`
-- `400 Bad Request`：路徑無效、引用的 `hash` 尚未上傳、`changes` 為空等。
+  - `200 OK`: `{ "vault": "MyNotes", "rev": 4, "created_at": "...", "applied": 2 }`
+  - `409 Conflict`: `{ "error": "revision conflict", "latest_rev": 4, "base_rev": 3 }`
+  - `410 Gone`: Vault is disconnected.
+  - `400 Bad Request`: Invalid path (including `.git` segments), missing blob, duplicate path, empty changes, or E2EE policy violation.
 
-### 2.6 歷史快照與單檔歷史查詢（差異備份回溯）
+### 2.6 Revision History
 - `GET /api/vaults/{vault}/revisions?limit=50&offset=0`
-  - `200 OK`：`{ "vault": "default", "latest_rev": 4, "revisions": [ { "rev": 4, "device_id": "...", "message": "...", "change_count": 2, "created_at": "..." } ] }`
 - `GET /api/vaults/{vault}/revisions/{rev}`
-  - `200 OK`：回傳特定版本 `rev` 當下的完整非刪除檔案快照（含 `changed_in_rev` 標記）。
-- `GET /api/vaults/{vault}/history?path=<url-encoded-path>&limit=50`
-  - `200 OK`：回傳單一檔案路徑在所有歷史版本中的變更紀錄（`rev`, `op`, `hash`, `size`, `mtime_ms`, `encryption`, `is_text`, `device_id`, `created_at`），供 Obsidian Plugin 一鍵還原舊版。
+- `GET /api/vaults/{vault}/history?path=<url-encoded-wire-path>&limit=50` (for E2EE vaults, clients pass `encryptPathId(plainPath)`).
 
-## 3. 預設檔案過濾規則（Client 端）
+### 2.7 Self-Service (`/api/me/*`) & Admin (`/api/admin/*`) Management
+- Self-service: `GET /api/me/profile`, `POST /api/me/pairing-codes`, `GET /api/me/devices`, `DELETE /api/me/devices/{id}`, `GET /api/me/vaults`, `POST /api/me/vaults/{vault}/disconnect`, `DELETE /api/me/vaults/{vault}/purge`, `GET /api/me/storage`.
+- Admin-only: `GET /api/admin/storage` (includes `git_mirror_push_status`), `POST /api/admin/gc[?dry_run=true][&force=true]` (respects 24-hour grace period unless `force=true`), `GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, and admin device/vault management endpoints.
 
-- **永遠排除（安全防呆）**：
-  - `.git/**`
+---
+
+## 3. Client Filter Rules
+
+- **Always Excluded**:
+  - Any path containing a `.git` segment (case-insensitive)
   - `.trash/**`
   - `.DS_Store`, `Thumbs.db`, `desktop.ini`
-  - `.obsidian/workspace.json`, `.obsidian/workspace-mobile.json`
-  - `.obsidian/plugins/self-devices-sync/data.json`（外掛自身本機設定與狀態，動態依 `manifest.id` 排除）
-- **預設純文字白名單（當「同步非文字檔」關閉時）**：
-  - `.md`, `.markdown`, `.txt`, `.canvas`, `.json`, `.yaml`, `.yml`, `.css`, `.csv`, `.tsv`, `.xml`, `.html`, `.svg`, `.ini`, `.toml`, `.js`, `.ts`, `.py`, `.sh`, `.sql`, `.syncignore`
-- **可選開關**：
-  - `syncNonTextFiles`（預設 `false`）：開啟後允許圖片/PDF 等二進位檔同步（可設單檔大小上限，預設 20 MB）。
-  - `syncObsidianConfig`（預設 `false`）：開啟後同步 `.obsidian/`（仍排除 `workspace*.json` 與本外掛自身狀態檔）。
+  - `<configDir>/workspace.json`, `<configDir>/workspace-mobile.json` (plus default `.obsidian/workspace*.json`)
+  - `<configDir>/plugins/<pluginId>/data.json` and any `.../plugins/self-devices-sync/data.json` (protects device token and E2EE passphrase even with custom Obsidian config folders)
+- **Server Size Limit**: Any file (text or binary) whose wire size would exceed `max_blob_bytes` is skipped without triggering deletions on either side.
+- **Default Plain-Text Allowlist (when `syncNonTextFiles` is `false`)**:
+  - `.md`, `.markdown`, `.txt`, `.canvas`, `.json`, `.yaml`, `.yml`, `.css`, `.csv`, `.tsv`, `.xml`, `.html`, `.htm`, `.svg`, `.ini`, `.toml`, `.js`, `.ts`, `.py`, `.sh`, `.sql`, `.syncignore`
+- **Optional Settings**:
+  - `syncNonTextFiles` (default `false`): Enables syncing binary attachments up to `maxNonTextMB` (default 20 MB; oversized files are skipped without deletion).
+  - `syncObsidianConfig` (default `false`): Syncs `<configDir>/` while still excluding `workspace*.json` and this plugin's `data.json`.
+
+---
+
+## 4. Git Mirror Remote Branching (`GIT_MIRROR_REMOTE`)
+
+- `GIT_MIRROR_BRANCH_MODE=per-vault` (default): Pushes each plain-text vault to `refs/heads/vaults/<owner>-<slug>-<sha8>` so multiple vaults and users can share one remote repository without non-fast-forward conflicts.
+- `GIT_MIRROR_BRANCH_MODE=main`: Legacy single-vault mode pushing directly to `main`. Existing single-vault deployments that already pushed to `main` can either set `GIT_MIRROR_BRANCH_MODE=main` or switch to `per-vault` to isolate multiple vaults on dedicated branches.

@@ -148,10 +148,3 @@ export class PlainBlobCodec implements BlobCodec {
     return payload;
   }
 }
-
-export function createBlobCodec(mode: EncryptionMode): BlobCodec {
-  if (mode === "none") {
-    return new PlainBlobCodec();
-  }
-  throw new Error(`Encryption mode "${mode}" is reserved for v2 and not yet enabled`);
-}

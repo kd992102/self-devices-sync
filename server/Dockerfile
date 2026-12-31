@@ -18,8 +18,9 @@ RUN go mod download
 COPY server/ ./
 ARG TARGETOS=linux
 ARG TARGETARCH
+ARG APP_VERSION=0.3.0
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/obsidian-sync-server .
+    go build -trimpath -ldflags="-s -w -X main.serverVersion=${APP_VERSION}" -o /out/obsidian-sync-server .
 
 # Stage 3: Minimal runtime image (~30MB, includes git for optional plain-text Git Mirror)
 FROM alpine:3.21

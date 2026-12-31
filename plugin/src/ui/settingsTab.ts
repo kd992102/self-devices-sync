@@ -1,6 +1,6 @@
 import { App, Notice, Platform, PluginSettingTab, Setting } from "obsidian";
 import { claimPairingCode } from "../core/client";
-import { createNewVaultCryptoParams } from "../core/crypto";
+import { createNewVaultCryptoParamsAsync } from "../core/crypto";
 import {
   buildPairingPayload,
   decodePairingCode,
@@ -295,7 +295,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
                     new Notice("Set an Encryption Passphrase (at least 8 characters) under Zero-Knowledge Encryption below first.", 6000);
                     return;
                   }
-                  const params = createNewVaultCryptoParams(s.encryptionPassphrase);
+                  const params = await createNewVaultCryptoParamsAsync(s.encryptionPassphrase);
                   regOpts = {
                     encryption_mode: params.encryption_mode,
                     kdf_salt: params.kdf_salt,
@@ -345,7 +345,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Encryption passphrase")
       .setDesc(
-        "Stays strictly on your devices (never sent to the server). Use the same passphrase on all your devices for an E2EE vault. Warning: lost passphrases cannot be recovered."
+        "Stays strictly on your devices (never sent to the server). Use a strong passphrase (12+ characters recommended, minimum 8) and enter the same passphrase on all your devices. Warning: lost passphrases cannot be recovered."
       )
       .addText((text) => {
         text.inputEl.type = "password";

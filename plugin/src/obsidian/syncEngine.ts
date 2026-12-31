@@ -104,7 +104,7 @@ export class ObsidianSyncEngine {
     this.cryptoCache = null;
   }
 
-  private unlockVaultSession(kdfSalt: string, keyCheck: string): VaultCryptoSession {
+  private async unlockVaultSession(kdfSalt: string, keyCheck: string): Promise<VaultCryptoSession> {
     const passphrase = this.getSettings().encryptionPassphrase;
     if (!passphrase) {
       throw new WrongPassphraseError(
@@ -119,7 +119,7 @@ export class ObsidianSyncEngine {
     if (this.cryptoCache && this.cryptoCache.cacheKey === cacheKey) {
       session = this.cryptoCache.session;
     } else {
-      session = new VaultCryptoSession(passphrase, kdfSalt);
+      session = await VaultCryptoSession.create(passphrase, kdfSalt);
       this.cryptoCache = { cacheKey, session };
     }
     session.assertKeyCheck(keyCheck);
@@ -465,7 +465,7 @@ export class ObsidianSyncEngine {
 
     const cryptoSession =
       vaultEncMode === "aes-256-gcm"
-        ? this.unlockVaultSession(remoteManifest.kdf_salt ?? "", remoteManifest.key_check ?? "")
+        ? await this.unlockVaultSession(remoteManifest.kdf_salt ?? "", remoteManifest.key_check ?? "")
         : null;
 
     const serverMaxBlobBytes =
@@ -913,7 +913,7 @@ export class ObsidianSyncEngine {
     const manifest = await client.getManifest();
     let queryPath = normalizePath(plainPath);
     if (manifest.encryption_mode === "aes-256-gcm") {
-      const session = this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
+      const session = await this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
       queryPath = session.encryptPathId(plainPath);
     }
     return client.getFileHistory(queryPath, limit);
@@ -931,7 +931,7 @@ export class ObsidianSyncEngine {
     }
     if (encryption === "aes-256-gcm") {
       const manifest = await client.getManifest();
-      const session = this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
+      const session = await this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
       return session.decryptBlob(raw);
     }
     return plainCodec.decode(raw, encryption);
