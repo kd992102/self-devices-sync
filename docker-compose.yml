@@ -31,10 +31,13 @@ services:
     environment:
       - LISTEN_ADDR=${LISTEN_ADDR:-:8080}
       - DATA_DIR=/data
-      - SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN:?SYNC_AUTH_TOKEN must be set in .env (generate with: openssl rand -hex 32)}
+      # Quoted: the ": " in the message would otherwise turn this entry into a YAML map.
+      - "SYNC_AUTH_TOKEN=${SYNC_AUTH_TOKEN:?SYNC_AUTH_TOKEN must be set in .env (generate with: openssl rand -hex 32)}"
       - MAX_BLOB_BYTES=${MAX_BLOB_BYTES:-52428800}
       - GIT_MIRROR_ENABLED=${GIT_MIRROR_ENABLED:-true}
       - GIT_MIRROR_REMOTE=${GIT_MIRROR_REMOTE:-}
+      - GIT_MIRROR_BRANCH_MODE=${GIT_MIRROR_BRANCH_MODE:-per-vault}
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-false}
       - DISCONNECTED_RETENTION_DAYS=${DISCONNECTED_RETENTION_DAYS:-30}
       - REVOKED_DEVICE_RETENTION_DAYS=${REVOKED_DEVICE_RETENTION_DAYS:-3}
     volumes:

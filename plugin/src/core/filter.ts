@@ -160,15 +160,19 @@ export function evaluateSyncFilter(
     return { include: false, isText, reason: "system-junk" };
   }
 
-  const isInConfigDir =
-    lower === ".obsidian" ||
-    lower.startsWith(".obsidian/") ||
-    lower === configDir ||
-    lower.startsWith(`${configDir}/`);
+  const isInOwnConfigDir = lower === configDir || lower.startsWith(`${configDir}/`);
+  const isInConfigDir = isInOwnConfigDir || lower === ".obsidian" || lower.startsWith(".obsidian/");
   if (isInConfigDir) {
     if (!opts.syncObsidianConfig) {
       return { include: false, isText, reason: "obsidian-config-disabled" };
     }
+  }
+
+  // Obsidian never indexes dot-files/folders and the local scan only walks this device's own
+  // configDir. Accepting any other hidden path from the server (e.g. another device's config
+  // folder) would make it look "deleted locally" on the next scan and delete it for everyone.
+  if (!isInOwnConfigDir && segments.some((seg) => seg.startsWith("."))) {
+    return { include: false, isText, reason: "hidden-path" };
   }
 
   if (matchesCustomIgnore(path, opts.customIgnorePatterns)) {

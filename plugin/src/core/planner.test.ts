@@ -132,7 +132,7 @@ describe("planSync (3-way sync planner)", () => {
     expect(plan.uploads.map((u) => u.path)).toEqual(["new-after-backup.md"]);
   });
 
-  it("never deletes oversized attachments that exist locally in excludedLocalPaths", () => {
+  it("never deletes oversized attachments listed in excludedPaths", () => {
     const base = { "Assets/report.pdf": baseRec("Assets/report.pdf", "hOld") };
     const local = {}; // excluded during local scan because it grew over maxNonTextMB
     const remote = { "Assets/report.pdf": remoteRec("Assets/report.pdf", "hOld") };

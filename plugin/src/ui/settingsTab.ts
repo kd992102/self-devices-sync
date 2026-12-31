@@ -14,7 +14,7 @@ import {
 import { EncryptionMode, VaultSummary } from "../core/types";
 import type SelfHostedSyncPlugin from "../main";
 import { createObsidianTransport } from "../obsidian/syncEngine";
-import { ConfirmMergeModal } from "./confirmModal";
+import { ConfirmMergeModal, ConfirmPlaintextModal } from "./confirmModal";
 
 export class SelfSyncSettingTab extends PluginSettingTab {
   private remoteVaults: VaultSummary[] = [];
@@ -57,7 +57,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
     }
   }
 
-  private async connectAndSyncVault(targetVaultId: string): Promise<void> {
+  private async connectAndSyncVault(targetVaultId: string, allowPlaintext = false): Promise<void> {
     const s = this.plugin.data.settings;
     const switched = s.vaultId !== targetVaultId;
     s.vaultId = targetVaultId;
@@ -74,6 +74,9 @@ export class SelfSyncSettingTab extends PluginSettingTab {
         lastSyncAt: ""
       };
       this.plugin.engine.clearCryptoCache();
+    }
+    if (allowPlaintext) {
+      this.plugin.data.state.allowPlaintext = true;
     }
     await this.plugin.savePluginData();
     await this.plugin.triggerSync(true);
@@ -158,15 +161,28 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           .setDesc(this.plugin.engine.lastError);
         if (this.plugin.engine.lastError.toLowerCase().includes("rollback") ||
             this.plugin.engine.lastError.toLowerCase().includes("diverged")) {
+          const recover = async (preferLocal: boolean): Promise<void> => {
+            this.plugin.engine.resetBaseline(preferLocal);
+            await this.plugin.savePluginData();
+            await this.plugin.triggerSync(true);
+            this.display();
+          };
+          errSetting.setDesc(
+            `${this.plugin.engine.lastError} After a server restore, first use "Keep This Device's Version" on the device with your newest notes, then "Merge With Server" on the others. Merging keeps the server version of diverging notes and saves yours as conflict copies.`
+          );
           errSetting.addButton((btn) =>
-            btn.setButtonText("Reset Baseline & Merge").setWarning().onClick(async () => {
-              this.plugin.data.state.baseRev = 0;
-              this.plugin.data.state.baseRevCreatedAt = undefined;
-              this.plugin.data.state.baseManifest = {};
-              this.plugin.engine.markLocalDirty();
-              await this.plugin.savePluginData();
-              await this.plugin.triggerSync(true);
-              this.display();
+            btn.setButtonText("Keep This Device's Version").setCta().onClick(() => recover(true))
+          );
+          errSetting.addButton((btn) =>
+            btn.setButtonText("Merge With Server").setWarning().onClick(() => recover(false))
+          );
+        }
+        if (this.plugin.engine.needsPlaintextConfirmation) {
+          errSetting.addButton((btn) =>
+            btn.setButtonText("Sync Unencrypted...").setWarning().onClick(() => {
+              new ConfirmPlaintextModal(this.app, s.vaultId, () =>
+                this.connectAndSyncVault(s.vaultId, true)
+              ).open();
             })
           );
         }
@@ -182,6 +198,15 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           .setName(`Skipped oversized files (${oversized.length})`)
           .setDesc(
             `Exceeded ${limitLabel} (kept locally, not deleted on server): ${oversized.slice(0, 5).join(", ")}${oversized.length > 5 ? ` (+${oversized.length - 5} more)` : ""}`
+          );
+      }
+
+      const oversizedRemote = this.plugin.engine.lastSummary?.oversizedRemoteFiles ?? [];
+      if (oversizedRemote.length > 0) {
+        new Setting(containerEl)
+          .setName(`Remote files too large for this device (${oversizedRemote.length})`)
+          .setDesc(
+            `Not downloaded, and any older local copy is left as is. Raise "Max non-text file size" to sync them: ${oversizedRemote.slice(0, 5).join(", ")}${oversizedRemote.length > 5 ? ` (+${oversizedRemote.length - 5} more)` : ""}`
           );
       }
 
@@ -227,7 +252,7 @@ export class SelfSyncSettingTab extends PluginSettingTab {
           });
         } else {
           const connectBtn = actions.createEl("button", { text: "Connect & Sync", cls: "mod-cta" });
-          connectBtn.addEventListener("click", async () => {
+          const connect = async (allowPlaintext: boolean): Promise<void> => {
             const localCount = this.app.vault.getFiles().length;
             const nameMismatch = !isNameMatch;
             if (nameMismatch || (localCount > 0 && v.file_count > 0)) {
@@ -238,13 +263,21 @@ export class SelfSyncSettingTab extends PluginSettingTab {
                 remoteFileCount: v.file_count,
                 nameMismatch,
                 onConfirm: async () => {
-                  await this.connectAndSyncVault(v.vault_id);
+                  await this.connectAndSyncVault(v.vault_id, allowPlaintext);
                 }
               }).open();
               return;
             }
             connectBtn.disabled = true;
-            await this.connectAndSyncVault(v.vault_id);
+            await this.connectAndSyncVault(v.vault_id, allowPlaintext);
+          };
+          connectBtn.addEventListener("click", async () => {
+            const expectsE2EE = s.encryptionPassphrase !== "" || s.encryptionMode === "aes-256-gcm";
+            if (v.encryption_mode !== "aes-256-gcm" && expectsE2EE) {
+              new ConfirmPlaintextModal(this.app, v.vault_id, () => connect(true)).open();
+              return;
+            }
+            await connect(false);
           });
 
           const isConfirming = this.pendingDeleteVault === v.vault_id;
@@ -306,7 +339,8 @@ export class SelfSyncSettingTab extends PluginSettingTab {
                 if (reg.resumed_git_archive) {
                   new Notice(`Resumed retained Git history for "${localVaultName}". Uploading current notes...`);
                 }
-                await this.connectAndSyncVault(localVaultName);
+                // Registering in plaintext here is the user's explicit choice of encryption mode.
+                await this.connectAndSyncVault(localVaultName, !useE2EE);
               } catch (err) {
                 btn.disabled = false;
                 new Notice(`Register failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
