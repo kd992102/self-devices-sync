@@ -203,6 +203,26 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the underlying connection.
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+const blobReadIdleTimeout = 60 * time.Second
+
+// idleTimeoutReader aborts an upload that stops making progress, while still allowing large
+// uploads over slow connections to take as long as they need.
+type idleTimeoutReader struct {
+	r       io.Reader
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (t *idleTimeoutReader) Read(p []byte) (int, error) {
+	_ = t.rc.SetReadDeadline(time.Now().Add(t.timeout))
+	return t.r.Read(p)
+}
+
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1027,7 +1047,13 @@ func (s *Server) handlePutBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := r.PathValue("hash")
-	size, existed, err := s.svc.PutBlobForUser(r.Context(), p.UserID, hash, r.Body)
+	rc := http.NewResponseController(w)
+	body := &idleTimeoutReader{r: r.Body, rc: rc, timeout: blobReadIdleTimeout}
+	size, existed, err := s.svc.PutBlobForUser(r.Context(), p.UserID, hash, body)
+	if err == nil {
+		// Keep the connection reusable; after a failed read the deadline must stay in place.
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, blobstore.ErrInvalidHash), errors.Is(err, blobstore.ErrHashMismatch):

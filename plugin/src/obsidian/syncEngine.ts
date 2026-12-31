@@ -18,10 +18,12 @@ import {
   BaseFileRecord,
   CommitChange,
   EncryptionMode,
+  FileHistoryEntry,
   FileHistoryResponse,
   LocalFileSnapshot,
   PluginSettings,
   RemoteFileEntry,
+  RemoteManifest,
   SyncFilterOptions,
   SyncState
 } from "../core/types";
@@ -31,6 +33,8 @@ export interface SyncRunSummary {
   localScanned: number;
   localSkipped: number;
   oversizedFiles: string[];
+  /** Remote files left alone because they exceed this device's size limits. */
+  oversizedRemoteFiles: string[];
   serverMaxBlobBytes?: number;
   remoteActive: number;
   uploaded: number;
@@ -40,6 +44,10 @@ export interface SyncRunSummary {
   conflicts: number;
   deferredLocalEdits: number;
   noop: boolean;
+}
+
+function isOversizedReason(reason: string | undefined): boolean {
+  return reason === "non-text-too-large" || reason === "exceeds-server-limit";
 }
 
 export function createObsidianTransport() {
@@ -72,12 +80,15 @@ export function createObsidianTransport() {
 export class ObsidianSyncEngine {
   private syncing = false;
   private applyingPaths = new Set<string>();
-  private recentlyApplied = new Map<string, number>();
+  /** Exact on-disk state this engine last wrote per path (null = deleted by the engine). */
+  private recentlyApplied = new Map<string, { mtime: number; size: number } | null>();
   private localDirty = true;
   private cryptoCache: { cacheKey: string; session: VaultCryptoSession } | null = null;
 
   public lastSummary: SyncRunSummary | null = null;
   public lastError = "";
+  /** Set when the last sync stopped because a plaintext vault needs explicit confirmation. */
+  public needsPlaintextConfirmation = false;
 
   constructor(
     private readonly app: App,
@@ -102,6 +113,49 @@ export class ObsidianSyncEngine {
 
   clearCryptoCache(): void {
     this.cryptoCache = null;
+  }
+
+  /**
+   * Leaves the "server rollback" halt. By default local and remote are merged (diverging files keep
+   * the server version plus a conflict copy). With preferLocal, this device's version of diverging
+   * files wins and is uploaded; files that only exist on the server are still downloaded.
+   */
+  resetBaseline(preferLocal: boolean): void {
+    const state = this.getState();
+    state.baseRev = 0;
+    state.baseRevCreatedAt = undefined;
+    state.baseManifest = {};
+    state.recoveryMode = preferLocal ? "prefer-local" : undefined;
+    this.localDirty = true;
+  }
+
+  /** Rejects plaintext downgrades and kdf_salt/key_check substitution before trusting a manifest. */
+  private assertPinnedSecurity(manifest: RemoteManifest): EncryptionMode {
+    const { vaultId } = this.getSettings();
+    const state = this.getState();
+    const mode: EncryptionMode = manifest.encryption_mode === "aes-256-gcm" ? "aes-256-gcm" : "none";
+    const wasPreviouslyEncrypted =
+      state.pinnedEncryptionMode === "aes-256-gcm" ||
+      (state.baseRev > 0 &&
+        Object.values(state.baseManifest).some((rec) => rec.encryption === "aes-256-gcm"));
+    if (wasPreviouslyEncrypted && mode !== "aes-256-gcm") {
+      throw new SyncSecurityError(
+        `Security alert: Server attempted to downgrade encrypted vault "${vaultId}" to plaintext ("${mode}"). Sync aborted; local files are untouched.`
+      );
+    }
+    if (mode === "aes-256-gcm") {
+      if (state.pinnedKdfSalt && manifest.kdf_salt !== state.pinnedKdfSalt) {
+        throw new SyncSecurityError(
+          `Security alert: Server changed kdf_salt for encrypted vault "${vaultId}". Sync aborted to protect your notes.`
+        );
+      }
+      if (state.pinnedKeyCheck && manifest.key_check !== state.pinnedKeyCheck) {
+        throw new SyncSecurityError(
+          `Security alert: Server changed key_check for encrypted vault "${vaultId}". Sync aborted to protect your notes.`
+        );
+      }
+    }
+    return mode;
   }
 
   private async unlockVaultSession(kdfSalt: string, keyCheck: string): Promise<VaultCryptoSession> {
@@ -131,9 +185,18 @@ export class ObsidianSyncEngine {
     if (this.applyingPaths.has(path)) {
       return true;
     }
-    const ts = this.recentlyApplied.get(path);
-    if (ts && Date.now() - ts < 2500) {
-      return true;
+    // Ignore the echo of our own write only while the file is still exactly what we wrote, so an
+    // edit made right after a download is never mistaken for it.
+    const applied = this.recentlyApplied.get(path);
+    if (applied !== undefined) {
+      const current = this.app.vault.getAbstractFileByPath(path);
+      const stat = current instanceof TFile ? current.stat : null;
+      const isOwnEcho =
+        applied === null
+          ? stat === null
+          : stat !== null && stat.mtime === applied.mtime && stat.size === applied.size;
+      if (isOwnEcho) return true;
+      this.recentlyApplied.delete(path);
     }
     const settings = this.getSettings();
     const decision = evaluateSyncFilter(path, undefined, this.buildFilterOptions(settings));
@@ -168,8 +231,9 @@ export class ObsidianSyncEngine {
     };
   }
 
-  private markRecentlyApplied(path: string): void {
-    this.recentlyApplied.set(normalizePath(path), Date.now());
+  private async recordApplied(path: string): Promise<void> {
+    const stat = await this.app.vault.adapter.stat(path);
+    this.recentlyApplied.set(path, stat ? { mtime: stat.mtime, size: stat.size } : null);
   }
 
   private async ensureParentDirs(adapter: DataAdapter, filePath: string): Promise<void> {
@@ -192,29 +256,25 @@ export class ObsidianSyncEngine {
 
     await this.ensureParentDirs(adapter, norm);
     this.applyingPaths.add(norm);
-    this.markRecentlyApplied(norm);
     try {
       const isDotPath = norm.startsWith(".") || norm.includes("/.");
-      if (!isDotPath) {
-        const existing = this.app.vault.getAbstractFileByPath(norm);
-        if (existing instanceof TFile) {
-          await this.app.vault.modifyBinary(existing, copy.buffer);
-          return;
-        }
+      const existing = isDotPath ? null : this.app.vault.getAbstractFileByPath(norm);
+      if (isDotPath) {
+        await adapter.writeBinary(norm, copy.buffer);
+      } else if (existing instanceof TFile) {
+        await this.app.vault.modifyBinary(existing, copy.buffer);
+      } else {
         await this.app.vault.createBinary(norm, copy.buffer);
-        return;
       }
-      await adapter.writeBinary(norm, copy.buffer);
+      await this.recordApplied(norm);
     } finally {
       this.applyingPaths.delete(norm);
-      this.markRecentlyApplied(norm);
     }
   }
 
   private async deleteVaultFile(filePath: string): Promise<void> {
     const norm = normalizePath(filePath);
     this.applyingPaths.add(norm);
-    this.markRecentlyApplied(norm);
     try {
       const existing = this.app.vault.getAbstractFileByPath(norm);
       if (existing instanceof TFile) {
@@ -226,14 +286,12 @@ export class ObsidianSyncEngine {
         } else {
           await this.app.vault.trash(existing, false);
         }
-        return;
-      }
-      if (await this.app.vault.adapter.exists(norm)) {
+      } else if (await this.app.vault.adapter.exists(norm)) {
         await this.app.vault.adapter.remove(norm);
       }
+      await this.recordApplied(norm);
     } finally {
       this.applyingPaths.delete(norm);
-      this.markRecentlyApplied(norm);
     }
   }
 
@@ -304,7 +362,7 @@ export class ObsidianSyncEngine {
       const decision = evaluateSyncFilter(path, size, filterOpts);
       if (!decision.include) {
         skippedCount++;
-        if (decision.reason === "non-text-too-large" || decision.reason === "exceeds-server-limit") {
+        if (isOversizedReason(decision.reason)) {
           excludedLocalPaths.add(path);
           oversizedFiles.push(path);
         }
@@ -370,6 +428,7 @@ export class ObsidianSyncEngine {
       throw new Error("Sync is already in progress");
     }
     this.syncing = true;
+    this.needsPlaintextConfirmation = false;
     try {
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
@@ -389,6 +448,8 @@ export class ObsidianSyncEngine {
             st.pinnedEncryptionMode = undefined;
             st.pinnedKdfSalt = undefined;
             st.pinnedKeyCheck = undefined;
+            st.allowPlaintext = undefined;
+            st.recoveryMode = undefined;
             st.baseRev = 0;
             st.baseRevCreatedAt = undefined;
             st.baseManifest = {};
@@ -437,30 +498,22 @@ export class ObsidianSyncEngine {
       );
     }
 
-    const vaultEncMode: EncryptionMode =
-      remoteManifest.encryption_mode === "aes-256-gcm" ? "aes-256-gcm" : "none";
-
     // S2: Prevent server-initiated plaintext downgrade or salt/key_check substitution
-    const wasPreviouslyEncrypted =
-      state.pinnedEncryptionMode === "aes-256-gcm" ||
-      (state.baseRev > 0 &&
-        Object.values(state.baseManifest).some((rec) => rec.encryption === "aes-256-gcm"));
-    if (wasPreviouslyEncrypted && vaultEncMode !== "aes-256-gcm") {
+    const vaultEncMode = this.assertPinnedSecurity(remoteManifest);
+
+    // Pins are gone on a first connection, including one the server forced by rotating vault_uid.
+    // If this device is set up for E2EE, never fall back to plaintext without explicit consent.
+    if (
+      vaultEncMode === "none" &&
+      state.baseRev === 0 &&
+      !state.pinnedEncryptionMode &&
+      !state.allowPlaintext &&
+      (settings.encryptionPassphrase !== "" || settings.encryptionMode === "aes-256-gcm")
+    ) {
+      this.needsPlaintextConfirmation = true;
       throw new SyncSecurityError(
-        `Security alert: Server attempted to downgrade encrypted vault "${settings.vaultId}" to plaintext ("${vaultEncMode}"). Sync aborted; local files are untouched.`
+        `Vault "${settings.vaultId}" is NOT encrypted on the server, but this device is set up for end-to-end encryption. Nothing was uploaded. Open Self Devices Sync settings to confirm plaintext sync, or disconnect.`
       );
-    }
-    if (vaultEncMode === "aes-256-gcm") {
-      if (state.pinnedKdfSalt && remoteManifest.kdf_salt !== state.pinnedKdfSalt) {
-        throw new SyncSecurityError(
-          `Security alert: Server changed kdf_salt for encrypted vault "${settings.vaultId}". Sync aborted to protect your notes.`
-        );
-      }
-      if (state.pinnedKeyCheck && remoteManifest.key_check !== state.pinnedKeyCheck) {
-        throw new SyncSecurityError(
-          `Security alert: Server changed key_check for encrypted vault "${settings.vaultId}". Sync aborted to protect your notes.`
-        );
-      }
     }
 
     const cryptoSession =
@@ -493,6 +546,7 @@ export class ObsidianSyncEngine {
         localScanned: trackedCount,
         localSkipped: this.lastSummary?.localSkipped ?? 0,
         oversizedFiles: this.lastSummary?.oversizedFiles ?? [],
+        oversizedRemoteFiles: this.lastSummary?.oversizedRemoteFiles ?? [],
         serverMaxBlobBytes,
         remoteActive: trackedCount,
         uploaded: 0,
@@ -513,6 +567,7 @@ export class ObsidianSyncEngine {
     // Unpack remote manifest into plaintext-keyed entries for 3-way planner
     const remoteMap: Record<string, RemoteFileEntry> = {};
     const remoteWireHashByPath = new Map<string, string>();
+    const oversizedRemoteFiles: string[] = [];
     let remoteActive = 0;
 
     for (const f of remoteManifest.files) {
@@ -548,6 +603,9 @@ export class ObsidianSyncEngine {
 
       const decision = evaluateSyncFilter(plainPath, effectiveSize, activeFilterOpts);
       if (!decision.include) {
+        if (!f.deleted && isOversizedReason(decision.reason)) {
+          oversizedRemoteFiles.push(plainPath);
+        }
         continue;
       }
       remoteWireHashByPath.set(plainPath, f.hash);
@@ -568,13 +626,34 @@ export class ObsidianSyncEngine {
       skippedCount,
       cacheUpdated
     } = await this.scanLocalFiles(settings, state, effectiveMaxBlobBytes);
+
+    // Recovery with "keep this device's version": treat the restored server state as the common
+    // ancestor of every diverging file so the local version uploads instead of conflicting.
+    let planBase = state.baseManifest;
+    if (state.recoveryMode === "prefer-local") {
+      planBase = { ...state.baseManifest };
+      for (const path of Object.keys(localMap)) {
+        const r = remoteMap[path];
+        if (r && !r.deleted) {
+          planBase[path] = {
+            path,
+            hash: r.hash,
+            size: r.size,
+            mtimeMs: r.mtime_ms,
+            isText: r.is_text,
+            encryption: r.encryption
+          };
+        }
+      }
+    }
+
     const plan = planSync(
-      state.baseManifest,
+      planBase,
       localMap,
       remoteMap,
       settings.deviceId,
       new Date(),
-      excludedLocalPaths
+      new Set([...excludedLocalPaths, ...oversizedRemoteFiles])
     );
 
     const conflictUploads: LocalFileSnapshot[] = [];
@@ -684,12 +763,13 @@ export class ObsidianSyncEngine {
     }
 
     // 2. Prepare wire blobs (encrypting locally if E2EE vault) & commit
-    const allUploads = [...plan.uploads, ...conflictUploads];
+    const allUploads: LocalFileSnapshot[] = [];
+    const uploadCandidates = [...plan.uploads, ...conflictUploads];
     let finalRev = remoteManifest.rev;
     let finalRevCreatedAt =
       finalRev > 0 ? remoteManifest.updated_at || state.baseRevCreatedAt : undefined;
 
-    if (allUploads.length > 0 || plan.deleteRemote.length > 0) {
+    if (uploadCandidates.length > 0 || plan.deleteRemote.length > 0) {
       interface PreparedUpload {
         snapshot: LocalFileSnapshot;
         wirePath: string;
@@ -699,8 +779,19 @@ export class ObsidianSyncEngine {
       }
 
       const prepared: PreparedUpload[] = [];
-      for (const u of allUploads) {
-        const plainBytes = await this.readPlainBytes(u.path, plainBytesByPath);
+      for (const candidate of uploadCandidates) {
+        const readDuringScan = plainBytesByPath.has(candidate.path);
+        const plainBytes = await this.readPlainBytes(candidate.path, plainBytesByPath);
+        let u = candidate;
+        if (!readDuringScan) {
+          // The scan used a cached hash, so the file may have been edited before this read. Always
+          // describe the bytes actually uploaded, or other devices reject them as tampered.
+          const hash = await plainCodec.hashBytes(plainBytes);
+          if (hash !== candidate.hash) {
+            u = { ...candidate, hash, size: plainBytes.byteLength };
+          }
+        }
+        allUploads.push(u);
         if (cryptoSession) {
           const { cipherBytes, cipherHash } = cryptoSession.encryptBlob(plainBytes);
           prepared.push({
@@ -818,8 +909,15 @@ export class ObsidianSyncEngine {
       };
     }
 
-    // Preserve previous baseline for excluded (oversized) and deferred (concurrently edited) paths
-    for (const preservedPath of new Set([...excludedLocalPaths, ...deferredPaths])) {
+    // Preserve previous baseline for excluded (oversized) and deferred (concurrently edited) paths.
+    // Remote-only oversized files keep no baseline, so raising the limit downloads them again
+    // instead of deleting them from the server.
+    const oversizedRemoteWithLocalCopy = oversizedRemoteFiles.filter((p) => localMap[p]);
+    for (const preservedPath of new Set([
+      ...excludedLocalPaths,
+      ...deferredPaths,
+      ...oversizedRemoteWithLocalCopy
+    ])) {
       const prev = state.baseManifest[preservedPath];
       if (prev) {
         nextBase[preservedPath] = prev;
@@ -857,6 +955,7 @@ export class ObsidianSyncEngine {
       cacheUpdated ||
       prunedCache ||
       pinChanged ||
+      state.recoveryMode !== undefined ||
       state.baseRev !== finalRev ||
       (finalRevCreatedAt && state.baseRevCreatedAt !== finalRevCreatedAt) ||
       (state.vaultUid ?? "") !== nextVaultUid;
@@ -876,6 +975,7 @@ export class ObsidianSyncEngine {
         state.baseRevCreatedAt = finalRevCreatedAt;
       }
       state.baseManifest = nextBase;
+      state.recoveryMode = undefined;
       state.lastSyncAt = new Date().toISOString();
       await this.persist();
     }
@@ -889,6 +989,7 @@ export class ObsidianSyncEngine {
       localScanned: Object.keys(localMap).length,
       localSkipped: skippedCount,
       oversizedFiles,
+      oversizedRemoteFiles,
       serverMaxBlobBytes,
       remoteActive,
       uploaded: allUploads.length,
@@ -912,16 +1013,29 @@ export class ObsidianSyncEngine {
     const client = this.buildClient();
     const manifest = await client.getManifest();
     let queryPath = normalizePath(plainPath);
-    if (manifest.encryption_mode === "aes-256-gcm") {
+    // Check pins first: a downgraded manifest must not trick us into sending the plaintext path.
+    if (this.assertPinnedSecurity(manifest) === "aes-256-gcm") {
       const session = await this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
-      queryPath = session.encryptPathId(plainPath);
+      queryPath = session.encryptPathId(queryPath);
     }
     return client.getFileHistory(queryPath, limit);
   }
 
-  async downloadAndDecryptBlob(hash: string, encryption: EncryptionMode): Promise<Uint8Array> {
+  /** Downloads one history revision of plainPath, verifying it belongs to that path and is intact. */
+  async downloadHistoryVersion(
+    plainPath: string,
+    entry: Pick<FileHistoryEntry, "hash" | "encryption" | "enc_meta">
+  ): Promise<Uint8Array> {
+    const { hash, encryption } = entry;
     const client = this.buildClient();
     const plainCodec = new PlainBlobCodec();
+    const manifest = await client.getManifest();
+    const vaultEncMode = this.assertPinnedSecurity(manifest);
+    if (vaultEncMode === "aes-256-gcm" && (encryption !== "aes-256-gcm" || !entry.enc_meta)) {
+      throw new SyncSecurityError(
+        `Security alert: Refusing unencrypted history entry for "${plainPath}" in an E2EE vault.`
+      );
+    }
     const raw = await client.downloadBlob(hash);
     const actualWireHash = await plainCodec.hashBytes(raw);
     if (hash && actualWireHash !== hash.toLowerCase()) {
@@ -929,16 +1043,25 @@ export class ObsidianSyncEngine {
         `Integrity check failed for downloaded blob ${hash.slice(0, 12)}: hash mismatch.`
       );
     }
-    if (encryption === "aes-256-gcm") {
-      const manifest = await client.getManifest();
+    if (vaultEncMode === "aes-256-gcm") {
       const session = await this.unlockVaultSession(manifest.kdf_salt ?? "", manifest.key_check ?? "");
-      return session.decryptBlob(raw);
+      const meta = session.decryptMeta(entry.enc_meta ?? "");
+      const plain = session.decryptBlob(raw);
+      if (meta.p !== normalizePath(plainPath) || (await plainCodec.hashBytes(plain)) !== meta.h) {
+        throw new SyncSecurityError(
+          `Integrity check failed for a history version of "${plainPath}" (possible blob substitution or corruption).`
+        );
+      }
+      return plain;
     }
     return plainCodec.decode(raw, encryption);
   }
 
-  async restoreFileVersion(path: string, hash: string, encryption: EncryptionMode): Promise<void> {
-    const plain = await this.downloadAndDecryptBlob(hash, encryption);
+  async restoreFileVersion(
+    path: string,
+    entry: Pick<FileHistoryEntry, "hash" | "encryption" | "enc_meta">
+  ): Promise<void> {
+    const plain = await this.downloadHistoryVersion(path, entry);
     await this.writeVaultFile(path, plain);
     this.markLocalDirty();
     await this.syncNow();

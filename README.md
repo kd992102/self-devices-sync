@@ -114,6 +114,7 @@ Edit `.env`:
 - [Multi-User Zero-Knowledge Cloudflare Access Guide](docs/CLOUDFLARE_MULTIUSER_DEPLOY.md) (`docker-compose.cf-prod.yml`)
 - [Google Cloud Always Free Deployment Guide](docs/GCP_DEPLOY.md) (with automated [`scripts/deploy-gcp.sh`](scripts/deploy-gcp.sh))
 - [Oracle Cloud Always Free Deployment Guide](docs/OCI_DEPLOY.md)
+- [Upgrading](docs/UPGRADING.md)
 - [Sync Protocol Specification](docs/SYNC_PROTOCOL.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
 - [Security Policy](SECURITY.md)

@@ -124,17 +124,73 @@ func (s *Store) Put(expectedHash string, r io.Reader) (size int64, existed bool,
 // PutForUser streams r, verifies its SHA-256 matches expectedHash, gzip-compresses it,
 // and atomically places it into the owner's isolated content-addressed store.
 func (s *Store) PutForUser(ownerID, expectedHash string, r io.Reader) (rawSize int64, diskBytes int64, existed bool, err error) {
-	owner, err := NormalizeOwner(ownerID)
+	staged, err := s.StageForUser(ownerID, expectedHash, r)
 	if err != nil {
 		return 0, 0, false, err
 	}
+	defer staged.Discard()
+	diskBytes, existed, err = staged.Commit()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return staged.RawSize(), diskBytes, existed, nil
+}
+
+// StagedBlob is a fully received and verified upload that is not yet visible in the store.
+type StagedBlob struct {
+	store   *Store
+	tmpPath string
+	dst     string
+	rawSize int64
+	gzSize  int64
+}
+
+func (b *StagedBlob) RawSize() int64 {
+	return b.rawSize
+}
+
+// Discard removes the temp file. It is a no-op after the blob was moved into the store.
+func (b *StagedBlob) Discard() {
+	if b.tmpPath != "" {
+		_ = os.Remove(b.tmpPath)
+		b.tmpPath = ""
+	}
+}
+
+// Commit atomically publishes the staged blob, or refreshes the existing copy's mtime.
+func (b *StagedBlob) Commit() (diskBytes int64, existed bool, err error) {
+	b.store.renameMu.Lock()
+	defer b.store.renameMu.Unlock()
+
+	if existingInfo, err := os.Stat(b.dst); err == nil {
+		now := time.Now()
+		_ = os.Chtimes(b.dst, now, now)
+		return existingInfo.Size(), true, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(b.dst), 0o750); err != nil {
+		return 0, false, fmt.Errorf("create shard dir: %w", err)
+	}
+	if err := os.Rename(b.tmpPath, b.dst); err != nil {
+		return 0, false, fmt.Errorf("commit blob file: %w", err)
+	}
+	b.tmpPath = ""
+	return b.gzSize, false, nil
+}
+
+// StageForUser receives and verifies an upload into a temp file without publishing it, so callers
+// can do the slow network part without holding any lock. Callers must always call Discard.
+func (s *Store) StageForUser(ownerID, expectedHash string, r io.Reader) (*StagedBlob, error) {
+	owner, err := NormalizeOwner(ownerID)
+	if err != nil {
+		return nil, err
+	}
 	if !ValidateHash(expectedHash) {
-		return 0, 0, false, ErrInvalidHash
+		return nil, ErrInvalidHash
 	}
 
 	tmpFile, err := os.CreateTemp(s.tmpDir, "upload-*.tmp")
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("create temp file: %w", err)
+		return nil, fmt.Errorf("create temp file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
 	cleanup := true
@@ -152,17 +208,17 @@ func (s *Store) PutForUser(ownerID, expectedHash string, r io.Reader) (rawSize i
 	n, err := io.Copy(io.MultiWriter(hasher, gzw), limited)
 	if err != nil {
 		_ = gzw.Close()
-		return 0, 0, false, fmt.Errorf("stream blob: %w", err)
+		return nil, fmt.Errorf("stream blob: %w", err)
 	}
 	if n > s.maxBytes {
 		_ = gzw.Close()
-		return 0, 0, false, ErrTooLarge
+		return nil, ErrTooLarge
 	}
 	if err := gzw.Close(); err != nil {
-		return 0, 0, false, fmt.Errorf("finalize gzip: %w", err)
+		return nil, fmt.Errorf("finalize gzip: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
-		return 0, 0, false, fmt.Errorf("sync temp file: %w", err)
+		return nil, fmt.Errorf("sync temp file: %w", err)
 	}
 	tmpInfo, statErr := tmpFile.Stat()
 	var gzSize int64
@@ -170,32 +226,22 @@ func (s *Store) PutForUser(ownerID, expectedHash string, r io.Reader) (rawSize i
 		gzSize = tmpInfo.Size()
 	}
 	if err := tmpFile.Close(); err != nil {
-		return 0, 0, false, fmt.Errorf("close temp file: %w", err)
+		return nil, fmt.Errorf("close temp file: %w", err)
 	}
 
 	actualHash := hex.EncodeToString(hasher.Sum(nil))
 	if actualHash != expectedHash {
-		return 0, 0, false, ErrHashMismatch
+		return nil, ErrHashMismatch
 	}
 
-	dst := s.blobPath(owner, expectedHash)
-	s.renameMu.Lock()
-	defer s.renameMu.Unlock()
-
-	if existingInfo, err := os.Stat(dst); err == nil {
-		now := time.Now()
-		_ = os.Chtimes(dst, now, now)
-		return n, existingInfo.Size(), true, nil
-	}
-
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return 0, 0, false, fmt.Errorf("create shard dir: %w", err)
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return 0, 0, false, fmt.Errorf("commit blob file: %w", err)
-	}
 	cleanup = false
-	return n, gzSize, false, nil
+	return &StagedBlob{
+		store:   s,
+		tmpPath: tmpPath,
+		dst:     s.blobPath(owner, expectedHash),
+		rawSize: n,
+		gzSize:  gzSize,
+	}, nil
 }
 
 type gzipReadCloser struct {

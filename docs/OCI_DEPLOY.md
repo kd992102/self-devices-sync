@@ -116,7 +116,13 @@ Optionally configure `GIT_MIRROR_REMOTE` in `.env` (or mirror `/data/backups` an
 
 ---
 
+To restore a backup, follow [Restore from a Daily SQLite Backup](GCP_DEPLOY.md#restore-from-a-daily-sqlite-backup), using your own clone directory in place of `/opt/self-devices-sync`.
+
+---
+
 ## 5. Updating Later
+
+Read [Upgrading](UPGRADING.md) first.
 
 ```bash
 cd ~/self-devices-sync

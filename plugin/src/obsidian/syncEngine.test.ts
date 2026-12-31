@@ -34,7 +34,8 @@ class FakeObsidianApp {
       new (TFile as any)(path, { size: f.bytes.byteLength, mtime: f.mtime });
 
     const adapter = {
-      exists: async (p: string) => self.files.has(p),
+      exists: async (p: string) =>
+        self.files.has(p) || Array.from(self.files.keys()).some((k) => k.startsWith(p + "/")),
       mkdir: async (_p: string) => {},
       stat: async (p: string) => {
         const f = self.files.get(p);
@@ -119,6 +120,7 @@ class FakeSyncServer {
   public revCreatedAt = new Map<number, string>();
   public files = new Map<string, RemoteFileEntry>();
   public blobs = new Map<string, Uint8Array>();
+  public historyQueries: string[] = [];
   public onBeforeDownload?: (hash: string) => Promise<void> | void;
   public onBeforeUpload?: (hash: string, bytes: Uint8Array) => Promise<void> | void;
   public onBeforeCommit?: (baseRev: number) => Promise<void> | void;
@@ -149,6 +151,11 @@ class FakeSyncServer {
         files: Array.from(this.files.values())
       };
       return jsonRes(200, manifest);
+    }
+
+    if (req.method === "GET" && path.endsWith("/history")) {
+      this.historyQueries.push(url.searchParams.get("path") ?? "");
+      return jsonRes(200, { vault: "Notes", path: url.searchParams.get("path"), entries: [] });
     }
 
     if (req.method === "POST" && path.endsWith("/blobs/missing")) {
@@ -243,8 +250,9 @@ class FakeSyncServer {
   };
 }
 
-function makeHarness(overrides?: Partial<PluginSettings>) {
+function makeHarness(overrides?: Partial<PluginSettings>, configDir = ".obsidian") {
   const fakeApp = new FakeObsidianApp();
+  fakeApp.configDir = configDir;
   const server = new FakeSyncServer();
   const settings: PluginSettings = {
     serverUrl: "https://sync.example.com",
@@ -651,5 +659,248 @@ describe("ObsidianSyncEngine Batch 1 security & P0 data safety", () => {
     expect(server.files.has("huge.csv")).toBe(false);
     // Local oversized file remains untouched
     expect(fakeApp.files.has("huge.csv")).toBe(true);
+  });
+});
+
+async function putRemoteFile(
+  server: FakeSyncServer,
+  path: string,
+  bytes: Uint8Array,
+  isText = true
+): Promise<string> {
+  const hash = await new PlainBlobCodec().hashBytes(bytes);
+  server.blobs.set(hash, bytes);
+  server.rev++;
+  server.revCreatedAt.set(server.rev, `2026-12-31T00:00:${String(server.rev).padStart(2, "0")}Z`);
+  server.files.set(path, {
+    path,
+    hash,
+    size: bytes.byteLength,
+    mtime_ms: 9000,
+    deleted: false,
+    encryption: "none",
+    is_text: isText,
+    updated_rev: server.rev
+  });
+  return hash;
+}
+
+describe("ObsidianSyncEngine follow-up fixes after v0.3.0", () => {
+  it("never overwrites a newer remote attachment that only exceeds THIS device's size limit", async () => {
+    const { fakeApp, server, settings, engine } = makeHarness({ syncNonTextFiles: true, maxNonTextMB: 1 });
+    fakeApp.putFile("Assets/design.psd", new Uint8Array(600 * 1024).fill(1));
+    await engine.syncNow(true);
+    expect(server.rev).toBe(1);
+
+    // Another device with a higher limit grows the attachment to 2 MB.
+    const newer = new Uint8Array(2 * 1024 * 1024).fill(2);
+    const newerHash = await putRemoteFile(server, "Assets/design.psd", newer, false);
+
+    const res = await engine.syncNow(true);
+    expect(res.uploaded).toBe(0);
+    expect(res.deletedLocal).toBe(0);
+    expect(server.rev).toBe(2);
+    expect(server.files.get("Assets/design.psd")?.hash).toBe(newerHash);
+    expect(fakeApp.files.get("Assets/design.psd")?.bytes.byteLength).toBe(600 * 1024);
+
+    // Raising the limit later downloads the newer version without a conflict copy.
+    settings.maxNonTextMB = 5;
+    const raised = await engine.syncNow(true);
+    expect(raised.downloaded).toBe(1);
+    expect(raised.conflicts).toBe(0);
+    expect(fakeApp.files.get("Assets/design.psd")?.bytes.byteLength).toBe(newer.byteLength);
+  });
+
+  it("does not delete an over-limit remote attachment after this device removed its own copy", async () => {
+    const { fakeApp, server, settings, engine } = makeHarness({ syncNonTextFiles: true, maxNonTextMB: 2 });
+    fakeApp.putFile("Assets/video.bin", new Uint8Array(1536 * 1024).fill(3));
+    await engine.syncNow(true);
+
+    settings.maxNonTextMB = 1;
+    fakeApp.files.delete("Assets/video.bin");
+    await engine.syncNow(true);
+    settings.maxNonTextMB = 2;
+    const res = await engine.syncNow(true);
+
+    expect(res.deletedRemote).toBe(0);
+    expect(server.files.get("Assets/video.bin")?.deleted).toBe(false);
+    expect(fakeApp.files.has("Assets/video.bin")).toBe(true);
+  });
+
+  it("ignores another device's config folder instead of deleting it from the server", async () => {
+    const { fakeApp, server, engine } = makeHarness({ syncObsidianConfig: true }, ".obsidian-mobile");
+    fakeApp.putFile(".obsidian-mobile/app.json", "{}");
+    await putRemoteFile(server, ".obsidian/app.json", new TextEncoder().encode('{"theme":"desktop"}'));
+
+    await engine.syncNow(true);
+    const second = await engine.syncNow(true);
+    expect(second.deletedRemote).toBe(0);
+    expect(server.files.get(".obsidian/app.json")?.deleted).toBe(false);
+    expect(server.files.get(".obsidian-mobile/app.json")?.deleted).toBe(false);
+    expect(fakeApp.files.has(".obsidian/app.json")).toBe(false);
+  });
+
+  it("does not defer forever when a leftover foreign config folder exists on disk", async () => {
+    const { fakeApp, server, engine } = makeHarness({ syncObsidianConfig: true }, ".obsidian-mobile");
+    fakeApp.putFile(".obsidian/app.json", "leftover");
+    await putRemoteFile(server, ".obsidian/app.json", new TextEncoder().encode('{"theme":"desktop"}'));
+
+    const res = await engine.syncNow(true);
+    expect(res.deferredLocalEdits).toBe(0);
+    expect(engine.isLocalDirty()).toBe(false);
+  });
+
+  it("keeps E2EE metadata in step with content edited between the scan and the upload retry", async () => {
+    const passphrase = "correct-horse-battery-staple";
+    const params = createNewVaultCryptoParams(passphrase);
+    const e2ee = { encryptionMode: "aes-256-gcm" as const, encryptionPassphrase: passphrase };
+    const { fakeApp, server, engine } = makeHarness(e2ee);
+    server.encryptionMode = "aes-256-gcm";
+    server.kdfSalt = params.kdf_salt;
+    server.keyCheck = params.key_check;
+
+    // First attempt fails after the scan, so the hash cache is warm for the next one.
+    fakeApp.putFile("note.md", "v1");
+    server.onBeforeUpload = () => {
+      throw new Error("network down");
+    };
+    await expect(engine.syncNow(true)).rejects.toThrow("network down");
+    server.onBeforeUpload = undefined;
+
+    // The user edits the note after the second scan but before its bytes are read.
+    const realTransport = server.transport;
+    const app = (engine as any).app;
+    const realRead = app.vault.readBinary;
+    app.vault.readBinary = async (file: any) => {
+      if (file.path === "note.md") fakeApp.putFile("note.md", "v2 edited");
+      return realRead(file);
+    };
+    await engine.syncNow(true);
+    app.vault.readBinary = realRead;
+    expect(server.transport).toBe(realTransport);
+
+    const entry = server.files.get(params.session.encryptPathId("note.md"))!;
+    const plain = params.session.decryptBlob(server.blobs.get(entry.hash)!);
+    expect(new TextDecoder().decode(plain)).toBe("v2 edited");
+    expect(params.session.decryptMeta(entry.enc_meta!).h).toBe(await new PlainBlobCodec().hashBytes(plain));
+  });
+
+  it("notices a user edit made right after a download, but still ignores its own write events", async () => {
+    const { fakeApp, server, engine } = makeHarness();
+    await putRemoteFile(server, "note.md", new TextEncoder().encode("remote"));
+    await engine.syncNow(true);
+
+    expect(engine.shouldIgnoreVaultEvent("note.md")).toBe(true);
+    fakeApp.putFile("note.md", "typed right after download");
+    expect(engine.shouldIgnoreVaultEvent("note.md")).toBe(false);
+  });
+});
+
+describe("Recovery after a server restore", () => {
+  async function restoredHarness() {
+    const h = makeHarness();
+    h.fakeApp.putFile("note.md", "v1");
+    h.fakeApp.putFile("deleted-later.md", "x");
+    await h.engine.syncNow(true);
+    const backup = new Map(h.server.files);
+    h.fakeApp.putFile("note.md", "v2 newest");
+    h.fakeApp.putFile("new.md", "created after backup");
+    h.fakeApp.files.delete("deleted-later.md");
+    await h.engine.syncNow(true);
+    h.server.rev = 1;
+    h.server.files = backup;
+    await expect(h.engine.syncNow(true)).rejects.toBeInstanceOf(ServerRollbackError);
+    return h;
+  }
+
+  it("keeps this device's newest notes without conflict copies or deletions", async () => {
+    const { fakeApp, server, engine, state } = await restoredHarness();
+    engine.resetBaseline(true);
+    let failOnce = true;
+    server.onBeforeCommit = () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("network down");
+      }
+    };
+    await expect(engine.syncNow(true)).rejects.toThrow("network down");
+    expect(state.recoveryMode).toBe("prefer-local");
+
+    const res = await engine.syncNow(true);
+    expect(res.conflicts).toBe(0);
+    expect(res.deletedRemote).toBe(0);
+    expect(fakeApp.getText("note.md")).toBe("v2 newest");
+    expect(new TextDecoder().decode(server.blobs.get(server.files.get("note.md")!.hash)!)).toBe("v2 newest");
+    expect(server.files.has("new.md")).toBe(true);
+    expect(fakeApp.files.has("deleted-later.md")).toBe(true);
+    expect(state.recoveryMode).toBeUndefined();
+  });
+
+  it("merge mode keeps the server version and preserves the local one as a conflict copy", async () => {
+    const { fakeApp, engine } = await restoredHarness();
+    engine.resetBaseline(false);
+    const res = await engine.syncNow(true);
+    expect(res.conflicts).toBe(1);
+    expect(fakeApp.getText("note.md")).toBe("v1");
+    const copy = Array.from(fakeApp.files.keys()).find((p) => p.includes("(conflict-dev-a-"));
+    expect(fakeApp.getText(copy!)).toBe("v2 newest");
+  });
+});
+
+describe("E2EE downgrade protection outside regular sync", () => {
+  async function encryptedHarness() {
+    const passphrase = "correct-horse-battery-staple";
+    const params = createNewVaultCryptoParams(passphrase);
+    const h = makeHarness({ encryptionMode: "aes-256-gcm", encryptionPassphrase: passphrase });
+    h.server.encryptionMode = "aes-256-gcm";
+    h.server.kdfSalt = params.kdf_salt;
+    h.server.keyCheck = params.key_check;
+    h.fakeApp.putFile("secret.md", "top secret");
+    await h.engine.syncNow(true);
+    return { ...h, session: params.session };
+  }
+
+  it("does not upload plaintext when the server rotates vault_uid to shed the pins", async () => {
+    const { server, engine, settings, state } = await encryptedHarness();
+    server.vaultUid = "uid-2";
+    server.encryptionMode = "none";
+    server.files.clear();
+    server.blobs.clear();
+    server.rev = 0;
+    await expect(engine.syncNow(true)).rejects.toThrow();
+
+    settings.vaultId = "Notes"; // user reconnects
+    await expect(engine.syncNow(true)).rejects.toBeInstanceOf(SyncSecurityError);
+    expect(engine.needsPlaintextConfirmation).toBe(true);
+    expect(server.blobs.size).toBe(0);
+
+    state.allowPlaintext = true; // explicit consent in the settings dialog
+    const res = await engine.syncNow(true);
+    expect(res.uploaded).toBe(1);
+    expect(engine.needsPlaintextConfirmation).toBe(false);
+  });
+
+  it("never sends the plaintext path to a downgraded server when opening history", async () => {
+    const { server, engine, session } = await encryptedHarness();
+    await engine.getFileHistoryForPath("secret.md");
+    expect(server.historyQueries).toEqual([session.encryptPathId("secret.md")]);
+
+    server.encryptionMode = "none";
+    await expect(engine.getFileHistoryForPath("secret.md")).rejects.toBeInstanceOf(SyncSecurityError);
+    expect(server.historyQueries).toHaveLength(1);
+  });
+
+  it("verifies history versions against their encrypted metadata", async () => {
+    const { server, engine, session } = await encryptedHarness();
+    const entry = server.files.get(session.encryptPathId("secret.md"))!;
+    const plain = await engine.downloadHistoryVersion("secret.md", entry);
+    expect(new TextDecoder().decode(plain)).toBe("top secret");
+
+    await expect(engine.downloadHistoryVersion("other.md", entry)).rejects.toBeInstanceOf(SyncSecurityError);
+    const wrongHash = { ...entry, enc_meta: session.encryptMeta({ p: "secret.md", h: "0".repeat(64) }) };
+    await expect(engine.downloadHistoryVersion("secret.md", wrongHash)).rejects.toBeInstanceOf(SyncSecurityError);
+    await expect(
+      engine.downloadHistoryVersion("secret.md", { hash: entry.hash, encryption: "none" })
+    ).rejects.toBeInstanceOf(SyncSecurityError);
   });
 });

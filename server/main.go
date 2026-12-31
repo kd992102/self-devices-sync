@@ -23,8 +23,8 @@ import (
 )
 
 // serverVersion can be overridden at build time via:
-//   go build -ldflags "-X main.serverVersion=0.3.0"
-var serverVersion = "0.3.0"
+//   go build -ldflags "-X main.serverVersion=0.3.1"
+var serverVersion = "0.3.1"
 
 const minAuthTokenLen = 24
 
@@ -279,6 +279,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           httpSrv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 	}
 
 	go func() {

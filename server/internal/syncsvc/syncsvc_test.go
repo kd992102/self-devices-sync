@@ -439,3 +439,145 @@ func TestConcurrentUploadsRespectCachedQuota(t *testing.T) {
 		t.Fatalf("expected some uploads to succeed and some to hit quota, got succeeded=%d quotaErrors=%d", succeeded, quotaErrors)
 	}
 }
+
+// blockingReader signals its first Read and then blocks until released.
+type blockingReader struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	data    *bytes.Reader
+}
+
+func (b *blockingReader) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return b.data.Read(p)
+}
+
+func TestStalledUploadDoesNotBlockGCOrOtherUploads(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	defer ms.Close()
+	svc := New(bs, ms, nil)
+
+	hashOf := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+
+	slow := []byte("slow upload")
+	reader := &blockingReader{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		data:    bytes.NewReader(slow),
+	}
+	slowDone := make(chan error, 1)
+	go func() {
+		_, _, err := svc.PutBlob(hashOf(slow), reader)
+		slowDone <- err
+	}()
+	<-reader.started
+
+	othersDone := make(chan error, 1)
+	go func() {
+		if _, err := svc.GarbageCollectBlobsWithOptions(ctx, false, true); err != nil {
+			othersDone <- err
+			return
+		}
+		fast := []byte("fast upload")
+		_, _, err := svc.PutBlob(hashOf(fast), bytes.NewReader(fast))
+		othersDone <- err
+	}()
+
+	select {
+	case err := <-othersDone:
+		if err != nil {
+			t.Errorf("GC or second upload failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("GC and other uploads are blocked by a stalled upload")
+	}
+
+	close(reader.release)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow upload: %v", err)
+	}
+	if !bs.Has(hashOf(slow)) {
+		t.Fatal("slow upload was not stored")
+	}
+}
+
+func TestGCDuringUploadDoesNotDoubleCountQuota(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	defer ms.Close()
+	svc := New(bs, ms, nil)
+
+	// The quota fits the ~800B upload once, but not twice.
+	u, err := svc.CreateUser(ctx, "new@example.com", "New User", "member", 1500)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Incompressible payload, so its size on disk stays above half of the quota.
+	var payload []byte
+	block := sha256.Sum256([]byte("seed"))
+	for len(payload) < 800 {
+		payload = append(payload, block[:]...)
+		block = sha256.Sum256(block[:])
+	}
+	sum := sha256.Sum256(payload)
+	hash := hex.EncodeToString(sum[:])
+
+	reader := &blockingReader{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		data:    bytes.NewReader(payload),
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := svc.PutBlobForUser(ctx, u.ID, hash, reader)
+		done <- err
+	}()
+	<-reader.started
+
+	// The user has no blobs yet, so this GC drops them from the usage cache mid-upload.
+	_, gcErr := svc.GarbageCollectBlobs(ctx, false)
+	close(reader.release)
+	if gcErr != nil {
+		t.Fatalf("GarbageCollectBlobs: %v", gcErr)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("upload within quota was rejected: %v", err)
+	}
+
+	onDisk, err := bs.UserDiskBytes(u.ID)
+	if err != nil {
+		t.Fatalf("UserDiskBytes: %v", err)
+	}
+	svc.quotaMu.Lock()
+	cached := svc.userDiskBytes[u.ID]
+	svc.quotaMu.Unlock()
+	if onDisk*2 <= u.QuotaBytes {
+		t.Fatalf("test payload too small to detect double counting: onDisk=%d", onDisk)
+	}
+	if cached != onDisk {
+		t.Fatalf("cached usage = %d, want %d (bytes on disk)", cached, onDisk)
+	}
+}

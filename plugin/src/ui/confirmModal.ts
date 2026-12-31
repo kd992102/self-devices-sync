@@ -76,3 +76,42 @@ export class ConfirmMergeModal extends Modal {
     this.contentEl.empty();
   }
 }
+
+/** Shown before a device that is set up for E2EE syncs with a vault stored unencrypted on the server. */
+export class ConfirmPlaintextModal extends Modal {
+  constructor(
+    app: App,
+    private readonly vaultId: string,
+    private readonly onConfirm: () => Promise<void>
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: "Sync Without Encryption?" });
+
+    const warn = contentEl.createDiv({ cls: "self-sync-warning-box" });
+    warn.createEl("strong", { text: "This vault is not end-to-end encrypted" });
+    warn.createEl("p", {
+      text: `"${this.vaultId}" is stored as plaintext on the server, but this device is set up for end-to-end encryption. If you continue, the server can read your notes and filenames.`
+    });
+    contentEl.createEl("p", {
+      text: "If this vault used to be encrypted, cancel and check the server first."
+    });
+
+    const btnRow = contentEl.createDiv({ cls: "self-sync-history-actions" });
+    btnRow.style.marginTop = "16px";
+    btnRow.style.justifyContent = "flex-end";
+    btnRow.createEl("button", { text: "Cancel", cls: "mod-cta" }).addEventListener("click", () => this.close());
+    btnRow.createEl("button", { text: "Sync Unencrypted", cls: "mod-warning" }).addEventListener("click", async () => {
+      this.close();
+      await this.onConfirm();
+    });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}

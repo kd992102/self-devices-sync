@@ -414,8 +414,6 @@ func (s *Service) PutBlob(hash string, r io.Reader) (int64, bool, error) {
 
 func (s *Service) PutBlobForUser(ctx context.Context, ownerUserID, hash string, r io.Reader) (int64, bool, error) {
 	owner := normalizeOwner(ownerUserID)
-	s.gcMu.RLock()
-	defer s.gcMu.RUnlock()
 
 	// Check user quota using the per-user cached counter (avoids O(N^2) directory scans).
 	var quota int64
@@ -433,7 +431,27 @@ func (s *Service) PutBlobForUser(ctx context.Context, ownerUserID, hash string, 
 		}
 	}
 
-	rawSize, diskBytes, existed, err := s.blobs.PutForUser(owner, hash, r)
+	// Receive the body before taking gcMu: a waiting GC blocks every new reader of the lock, so
+	// one slow or stalled upload must never hold it while streaming.
+	staged, err := s.blobs.StageForUser(owner, hash, r)
+	if err != nil {
+		return 0, false, err
+	}
+	defer staged.Discard()
+
+	s.gcMu.RLock()
+	defer s.gcMu.RUnlock()
+
+	// A GC that ran while the body was streaming may have dropped this owner from the usage cache.
+	// Reload it before publishing: loading afterwards would already include the new blob on disk and
+	// count it twice. No GC can run again until the lock is released.
+	if quota > 0 {
+		s.quotaMu.Lock()
+		_, _ = s.getOrLoadUserDiskBytesLocked(owner)
+		s.quotaMu.Unlock()
+	}
+
+	diskBytes, existed, err := staged.Commit()
 	if err != nil {
 		return 0, false, err
 	}
@@ -454,7 +472,7 @@ func (s *Service) PutBlobForUser(ctx context.Context, ownerUserID, hash string, 
 		}
 		s.quotaMu.Unlock()
 	}
-	return rawSize, existed, nil
+	return staged.RawSize(), existed, nil
 }
 
 func (s *Service) OpenBlob(hash string) (io.ReadCloser, error) {

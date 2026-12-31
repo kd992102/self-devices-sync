@@ -18,7 +18,7 @@ RUN go mod download
 COPY server/ ./
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG APP_VERSION=0.3.0
+ARG APP_VERSION=0.3.1
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w -X main.serverVersion=${APP_VERSION}" -o /out/obsidian-sync-server .
 

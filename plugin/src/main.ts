@@ -6,6 +6,7 @@ import {
   SyncSecurityError,
   VaultDisconnectedError
 } from "./core/client";
+import { followUpDelayMs } from "./core/backoff";
 import { WrongPassphraseError } from "./core/crypto";
 import { decodePairTicket, isValidPairingCode, normalizePairingCode, PAIR_TICKET_PREFIX } from "./core/pairing";
 import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
@@ -60,6 +61,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
   private pollTimer: number | null = null;
   private lastResumeSyncAt = 0;
   private pendingBackgroundSync = false;
+  private consecutiveDeferredSyncs = 0;
   private consecutiveBgFailures = 0;
   private lastNotifiedBgErrorKey = "";
 
@@ -334,7 +336,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
     }
   }
 
-  private scheduleFollowUpSync(): void {
+  private scheduleFollowUpSync(delayMs: number): void {
     if (this.followUpTimer !== null) {
       window.clearTimeout(this.followUpTimer);
     }
@@ -343,7 +345,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
       if (this.isConfigured() && !this.engine.isSyncing()) {
         void this.triggerSync(false);
       }
-    }, 250);
+    }, delayMs);
   }
 
   async triggerSync(manual: boolean): Promise<void> {
@@ -376,6 +378,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
       succeeded = true;
       this.consecutiveBgFailures = 0;
       this.lastNotifiedBgErrorKey = "";
+      this.consecutiveDeferredSyncs = summary.deferredLocalEdits > 0 ? this.consecutiveDeferredSyncs + 1 : 0;
       this.setStatus(`Sync (${this.data.settings.vaultId}): rev ${summary.rev}`);
       if (summary.conflicts > 0) {
         new Notice(
@@ -393,6 +396,12 @@ export default class SelfHostedSyncPlugin extends Plugin {
             `Sync complete (rev ${summary.rev}): uploaded ${summary.uploaded}, downloaded ${summary.downloaded}, deleted local ${summary.deletedLocal} / remote ${summary.deletedRemote}`
           );
         }
+      }
+      if (manual && summary.oversizedRemoteFiles.length > 0) {
+        new Notice(
+          `${summary.oversizedRemoteFiles.length} remote file(s) exceed this device's size limit and were not downloaded: ${summary.oversizedRemoteFiles.slice(0, 3).join(", ")}`,
+          8000
+        );
       }
       if (manual && summary.oversizedFiles.length > 0) {
         const sample = summary.oversizedFiles.slice(0, 3).join(", ");
@@ -447,7 +456,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
     } finally {
       if (succeeded && (this.pendingBackgroundSync || this.engine.isLocalDirty())) {
         this.pendingBackgroundSync = false;
-        this.scheduleFollowUpSync();
+        this.scheduleFollowUpSync(followUpDelayMs(this.consecutiveDeferredSyncs));
       }
     }
   }

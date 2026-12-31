@@ -193,6 +193,10 @@ export interface SyncState {
   pinnedEncryptionMode?: EncryptionMode;
   pinnedKdfSalt?: string;
   pinnedKeyCheck?: string;
+  /** The user explicitly accepted syncing this vault unencrypted although E2EE is configured. */
+  allowPlaintext?: boolean;
+  /** Pending recovery after a server restore; survives restarts until one sync succeeds. */
+  recoveryMode?: "prefer-local";
   baseRev: number;
   baseRevCreatedAt?: string;
   baseManifest: Record<string, BaseFileRecord>;

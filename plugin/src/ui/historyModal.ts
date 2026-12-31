@@ -58,7 +58,7 @@ export class FileHistoryModal extends Modal {
         const previewBtn = actions.createEl("button", { text: "Preview" });
         previewBtn.addEventListener("click", async () => {
           try {
-            const plain = await this.plugin.engine.downloadAndDecryptBlob(entry.hash, entry.encryption);
+            const plain = await this.plugin.engine.downloadHistoryVersion(this.filePath, entry);
             previewEl.setText(new TextDecoder("utf-8").decode(plain));
             previewEl.style.display = "block";
           } catch (err) {
@@ -71,7 +71,7 @@ export class FileHistoryModal extends Modal {
       restoreBtn.addEventListener("click", async () => {
         try {
           restoreBtn.disabled = true;
-          await this.plugin.engine.restoreFileVersion(this.filePath, entry.hash, entry.encryption);
+          await this.plugin.engine.restoreFileVersion(this.filePath, entry);
           new Notice(`Restored ${this.filePath} to rev ${entry.rev} and synced.`);
           this.close();
         } catch (err) {

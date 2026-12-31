@@ -49,7 +49,7 @@ export function planSync(
   remote: Record<string, RemoteFileEntry>,
   deviceId: string,
   now: Date = new Date(),
-  excludedLocalPaths?: ReadonlySet<string>
+  excludedPaths?: ReadonlySet<string>
 ): SyncPlan {
   const plan: SyncPlan = {
     uploads: [],
@@ -69,9 +69,10 @@ export function planSync(
   const sortedPaths = Array.from(allPaths).sort();
 
   for (const path of sortedPaths) {
-    // Files that exist locally but are currently excluded (e.g. exceeded maxNonTextMB)
-    // must NEVER be treated as deletions on either side.
-    if (excludedLocalPaths?.has(path)) {
+    // Files that exist but are currently excluded on EITHER side (e.g. exceeded this device's
+    // maxNonTextMB) must never be treated as deleted or missing: a remote version that is merely
+    // too large for this device would otherwise be overwritten by the older local copy.
+    if (excludedPaths?.has(path)) {
       continue;
     }
 

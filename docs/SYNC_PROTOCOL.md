@@ -92,7 +92,10 @@ This document is the authoritative contract between `self-devices-sync-server` (
 ```
   - `404 Not Found`: Vault does not exist.
   - `410 Gone`: Vault was disconnected on the server (`{"error": "vault_disconnected"}`).
-  - Clients halt sync with a rollback warning if `manifest.rev < local.baseRev` or `base_rev_created_at` diverges from the locally recorded timestamp.
+  - Clients halt sync with a rollback warning if `manifest.rev < local.baseRev` or `base_rev_created_at` diverges from the locally recorded timestamp. The user then chooses:
+    - **Keep This Device's Version**: diverging files are uploaded from this device; files that only exist on the server are downloaded. Nothing is deleted.
+    - **Merge With Server**: diverging files keep the server version, and the local version is saved as a conflict copy.
+  - On a first connection (no pins yet), a client that has an encryption passphrase or E2EE mode configured refuses a plaintext vault until the user explicitly confirms it.
 
 ### 2.4 Blobs (Per-User Isolated CAS)
 - `POST /api/vaults/{vault}/blobs/missing`
@@ -144,7 +147,7 @@ This document is the authoritative contract between `self-devices-sync-server` (
 ### 2.6 Revision History
 - `GET /api/vaults/{vault}/revisions?limit=50&offset=0`
 - `GET /api/vaults/{vault}/revisions/{rev}`
-- `GET /api/vaults/{vault}/history?path=<url-encoded-wire-path>&limit=50` (for E2EE vaults, clients pass `encryptPathId(plainPath)`).
+- `GET /api/vaults/{vault}/history?path=<url-encoded-wire-path>&limit=50` (for E2EE vaults, clients pass `encryptPathId(plainPath)` after checking the pinned encryption parameters, and verify each downloaded version against its `enc_meta`).
 
 ### 2.7 Self-Service (`/api/me/*`) & Admin (`/api/admin/*`) Management
 - Self-service: `GET /api/me/profile`, `POST /api/me/pairing-codes`, `GET /api/me/devices`, `DELETE /api/me/devices/{id}`, `GET /api/me/vaults`, `POST /api/me/vaults/{vault}/disconnect`, `DELETE /api/me/vaults/{vault}/purge`, `GET /api/me/storage`.
@@ -160,6 +163,8 @@ This document is the authoritative contract between `self-devices-sync-server` (
   - `.DS_Store`, `Thumbs.db`, `desktop.ini`
   - `<configDir>/workspace.json`, `<configDir>/workspace-mobile.json` (plus default `.obsidian/workspace*.json`)
   - `<configDir>/plugins/<pluginId>/data.json` and any `.../plugins/self-devices-sync/data.json` (protects device token and E2EE passphrase even with custom Obsidian config folders)
+  - Any other hidden path (a segment starting with `.`) outside this device's own `<configDir>`. Obsidian does not index such paths, so accepting them from the server would make them look deleted locally. Devices with different config folder names therefore do not exchange settings.
+- **Oversized Remote Files**: A remote file above this device's `maxNonTextMB` is neither downloaded, deleted, nor overwritten by an older local copy. Raising the limit downloads it.
 - **Server Size Limit**: Any file (text or binary) whose wire size would exceed `max_blob_bytes` is skipped without triggering deletions on either side.
 - **Default Plain-Text Allowlist (when `syncNonTextFiles` is `false`)**:
   - `.md`, `.markdown`, `.txt`, `.canvas`, `.json`, `.yaml`, `.yml`, `.css`, `.csv`, `.tsv`, `.xml`, `.html`, `.htm`, `.svg`, `.ini`, `.toml`, `.js`, `.ts`, `.py`, `.sh`, `.sql`, `.syncignore`
