@@ -151,22 +151,35 @@ func TestAPIEndToEndAndGC(t *testing.T) {
 		t.Fatalf("expected 410 Gone for disconnected vault commit, got %d", rec.Code)
 	}
 
-	// Dry run GC reports 1 orphan without deleting
-	req = httptest.NewRequest(http.MethodPost, "/api/admin/gc?dry_run=true", nil)
+	// Default GC respects the 24h grace period for recently uploaded blobs
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/gc", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gc default got %d", rec.Code)
+	}
+	var report syncsvc.GCReport
+	_ = json.Unmarshal(rec.Body.Bytes(), &report)
+	if report.DryRun || report.Deleted != 0 || report.SkippedRecent != 1 {
+		t.Fatalf("expected recent orphan blob to be protected by grace period, got: %+v", report)
+	}
+
+	// Forced dry-run GC reports 1 orphan without deleting
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/gc?dry_run=true&force=true", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("gc dry_run got %d", rec.Code)
 	}
-	var report syncsvc.GCReport
 	_ = json.Unmarshal(rec.Body.Bytes(), &report)
 	if !report.DryRun || report.Deleted != 1 {
 		t.Fatalf("unexpected dry_run gc report: %+v", report)
 	}
 
-	// Real GC deletes the orphan blob
-	req = httptest.NewRequest(http.MethodPost, "/api/admin/gc", nil)
+	// Forced real GC deletes the orphan blob
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/gc?force=true", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -654,5 +667,24 @@ func TestManifestIncludesBaseRevCreatedAtAndRejectsGitPath(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &m)
 	if m.BaseRevCreatedAt == "" || m.BaseRevCreatedAt != commitRes.CreatedAt {
 		t.Fatalf("expected base_rev_created_at=%q, got %q", commitRes.CreatedAt, m.BaseRevCreatedAt)
+	}
+	if m.MaxBlobBytes != 1024*1024 {
+		t.Fatalf("expected manifest max_blob_bytes=%d, got %d", 1024*1024, m.MaxBlobBytes)
+	}
+
+	// Ping also reports max_blob_bytes
+	req = httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ping got %d", rec.Code)
+	}
+	var pingRes struct {
+		MaxBlobBytes int64 `json:"max_blob_bytes"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pingRes)
+	if pingRes.MaxBlobBytes != 1024*1024 {
+		t.Fatalf("expected ping max_blob_bytes=%d, got %d", 1024*1024, pingRes.MaxBlobBytes)
 	}
 }

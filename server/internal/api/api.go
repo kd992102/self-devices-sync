@@ -454,6 +454,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		"server_time":        time.Now().UTC().Format(time.RFC3339),
 		"git_mirror_enabled": s.gitMirrorEnabled,
 		"require_e2ee":       s.svc.RequireE2EE(),
+		"max_blob_bytes":     s.svc.MaxBlobBytes(),
 		"auth_mode":          s.authMode,
 		"user_email":         p.Email,
 	})
@@ -678,6 +679,7 @@ func (s *Server) handleAdminStorage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 	dryRun := strings.EqualFold(r.URL.Query().Get("dry_run"), "true") || r.URL.Query().Get("dry_run") == "1"
+	force := strings.EqualFold(r.URL.Query().Get("force"), "true") || r.URL.Query().Get("force") == "1"
 	purgedVaults := 0
 	var purgedDevices int64
 	if !dryRun {
@@ -688,7 +690,7 @@ func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 			purgedDevices = n
 		}
 	}
-	report, err := s.svc.GarbageCollectBlobs(r.Context(), dryRun)
+	report, err := s.svc.GarbageCollectBlobsWithOptions(r.Context(), dryRun, force)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -698,6 +700,7 @@ func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 		"scanned":        report.Scanned,
 		"referenced":     report.Referenced,
 		"deleted":        report.Deleted,
+		"skipped_recent": report.SkippedRecent,
 		"freed_bytes":    report.FreedBytes,
 		"purged_vaults":  purgedVaults,
 		"purged_devices": purgedDevices,
@@ -966,6 +969,7 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	m.MaxBlobBytes = s.svc.MaxBlobBytes()
 	if rawBaseRev := strings.TrimSpace(r.URL.Query().Get("base_rev")); rawBaseRev != "" {
 		if baseRev, parseErr := strconv.ParseInt(rawBaseRev, 10, 64); parseErr == nil && baseRev > 0 {
 			if createdAt, revErr := s.svc.GetRevisionCreatedAtForUser(r.Context(), p.UserID, vault, baseRev); revErr == nil {

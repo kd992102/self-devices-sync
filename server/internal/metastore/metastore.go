@@ -115,6 +115,7 @@ type Manifest struct {
 	Rev              int64       `json:"rev"`
 	UpdatedAt        string      `json:"updated_at"`
 	BaseRevCreatedAt string      `json:"base_rev_created_at,omitempty"`
+	MaxBlobBytes     int64       `json:"max_blob_bytes,omitempty"`
 	Files            []FileEntry `json:"files"`
 }
 

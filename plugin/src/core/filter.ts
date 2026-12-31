@@ -175,6 +175,10 @@ export function evaluateSyncFilter(
     return { include: false, isText, reason: "custom-ignore" };
   }
 
+  if (sizeBytes !== undefined && opts.maxBlobBytes && opts.maxBlobBytes > 0 && sizeBytes > opts.maxBlobBytes) {
+    return { include: false, isText, reason: "exceeds-server-limit" };
+  }
+
   if (!isText) {
     if (!opts.syncNonTextFiles) {
       return { include: false, isText, reason: "non-text-disabled" };

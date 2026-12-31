@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -236,5 +239,203 @@ func TestMultiTenantIsolationQuotaAndRequireE2EE(t *testing.T) {
 		Changes:     []metastore.Change{{Path: "plain.md", Op: "upsert", Hash: hash, Size: int64(len(payload)), Encryption: "none", IsText: true}},
 	}); !errors.Is(err, ErrEncryptionRequired) {
 		t.Fatalf("expected ErrEncryptionRequired on unencrypted upsert, got %v", err)
+	}
+}
+
+func TestGCGracePeriodTouchAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	blobDir := filepath.Join(root, "blobs")
+
+	bs, err := blobstore.New(blobDir, 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	defer ms.Close()
+
+	svc := New(bs, ms, nil)
+	if _, _, err := svc.RegisterVault(ctx, "Notes"); err != nil {
+		t.Fatalf("RegisterVault: %v", err)
+	}
+
+	// 1. Freshly uploaded uncommitted blob is protected by 24h grace period
+	fresh := []byte("fresh-uncommitted-blob")
+	freshSum := sha256.Sum256(fresh)
+	freshHash := hex.EncodeToString(freshSum[:])
+	if _, _, err := svc.PutBlob(freshHash, bytes.NewReader(fresh)); err != nil {
+		t.Fatalf("PutBlob fresh: %v", err)
+	}
+
+	rep, err := svc.GarbageCollectBlobs(ctx, false)
+	if err != nil {
+		t.Fatalf("GarbageCollectBlobs: %v", err)
+	}
+	if rep.Deleted != 0 || rep.SkippedRecent != 1 {
+		t.Fatalf("expected fresh blob to be skipped by grace period, got %+v", rep)
+	}
+
+	// 2. Backdate two unreferenced blobs past 24h; touch one via FindMissingBlobs -> only the untouched one is deleted
+	old := []byte("old-orphan-blob")
+	oldSum := sha256.Sum256(old)
+	oldHash := hex.EncodeToString(oldSum[:])
+	if _, _, err := svc.PutBlob(oldHash, bytes.NewReader(old)); err != nil {
+		t.Fatalf("PutBlob old: %v", err)
+	}
+	past := time.Now().Add(-48 * time.Hour)
+	for _, h := range []string{freshHash, oldHash} {
+		p := filepath.Join(blobDir, h[0:2], h[2:4], h+".gz")
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatalf("Chtimes %s: %v", h, err)
+		}
+	}
+
+	missing, err := svc.FindMissingBlobs([]string{freshHash})
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("FindMissingBlobs expected 0 missing, got %v err=%v", missing, err)
+	}
+
+	rep, err = svc.GarbageCollectBlobs(ctx, false)
+	if err != nil {
+		t.Fatalf("GarbageCollectBlobs after touch: %v", err)
+	}
+	if rep.Deleted != 1 || rep.SkippedRecent != 1 {
+		t.Fatalf("expected 1 deleted (old) and 1 skipped (touched fresh), got %+v", rep)
+	}
+	if !bs.Has(freshHash) || bs.Has(oldHash) {
+		t.Fatalf("unexpected blob presence: fresh=%v old=%v", bs.Has(freshHash), bs.Has(oldHash))
+	}
+
+	// 3. Concurrent PutBlob + Commit + forced GC under -race must NEVER delete a committed blob
+	const workers = 12
+	committedHashes := make([]string, workers)
+	var wg sync.WaitGroup
+	var commitMu sync.Mutex
+	var rev int64
+
+	// Background GC loop
+	stopGC := make(chan struct{})
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for {
+			select {
+			case <-stopGC:
+				return
+			default:
+				_, _ = svc.GarbageCollectBlobsWithOptions(ctx, false, false)
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			data := []byte(fmt.Sprintf("concurrent-note-%d-%d", idx, time.Now().UnixNano()))
+			sum := sha256.Sum256(data)
+			h := hex.EncodeToString(sum[:])
+			if _, _, err := svc.PutBlob(h, bytes.NewReader(data)); err != nil {
+				t.Errorf("PutBlob %d: %v", idx, err)
+				return
+			}
+			commitMu.Lock()
+			res, err := svc.Commit(ctx, metastore.CommitInput{
+				VaultID:  "Notes",
+				BaseRev:  rev,
+				DeviceID: "race-dev",
+				Changes: []metastore.Change{
+					{Path: fmt.Sprintf("note-%d.md", idx), Op: "upsert", Hash: h, Size: int64(len(data)), IsText: true},
+				},
+			})
+			if err != nil {
+				commitMu.Unlock()
+				t.Errorf("Commit %d: %v", idx, err)
+				return
+			}
+			rev = res.Rev
+			committedHashes[idx] = h
+			commitMu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	close(stopGC)
+	gcWG.Wait()
+
+	// Final forced GC must keep every committed blob intact
+	if _, err := svc.GarbageCollectBlobsWithOptions(ctx, false, true); err != nil {
+		t.Fatalf("final forced GC: %v", err)
+	}
+	for i, h := range committedHashes {
+		if h == "" || !bs.Has(h) {
+			t.Fatalf("committed blob %d (%s) missing after concurrent GC", i, h)
+		}
+	}
+}
+
+func TestConcurrentUploadsRespectCachedQuota(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	defer ms.Close()
+
+	svc := New(bs, ms, nil)
+	// Quota allows ~2 incompressible 512B blobs (~1050 bytes total) but not 10
+	u, err := svc.CreateUser(ctx, "quota@example.com", "Quota User", "member", 1200)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	quotaErrors := 0
+
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			buf := make([]byte, 512)
+			for j := range buf {
+				buf[j] = byte((j*97 + idx*31 + 13) ^ (j >> 1))
+			}
+			sum := sha256.Sum256(buf)
+			h := hex.EncodeToString(sum[:])
+			_, _, err := svc.PutBlobForUser(ctx, u.ID, h, bytes.NewReader(buf))
+			mu.Lock()
+			if err == nil {
+				succeeded++
+			} else if errors.Is(err, ErrQuotaExceeded) {
+				quotaErrors++
+			} else {
+				t.Errorf("unexpected error on upload %d: %v", idx, err)
+			}
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	diskUsed, err := bs.UserDiskBytes(u.ID)
+	if err != nil {
+		t.Fatalf("UserDiskBytes: %v", err)
+	}
+	if diskUsed > u.QuotaBytes {
+		t.Fatalf("cached quota allowed overshoot: diskUsed=%d > quota=%d (succeeded=%d, quotaErrors=%d)", diskUsed, u.QuotaBytes, succeeded, quotaErrors)
+	}
+	if succeeded == 0 || quotaErrors == 0 {
+		t.Fatalf("expected some uploads to succeed and some to hit quota, got succeeded=%d quotaErrors=%d", succeeded, quotaErrors)
 	}
 }

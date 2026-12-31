@@ -1,10 +1,12 @@
 import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
 import {
   claimPairingCode,
+  QuotaExceededError,
   ServerRollbackError,
   SyncSecurityError,
   VaultDisconnectedError
 } from "./core/client";
+import { WrongPassphraseError } from "./core/crypto";
 import { decodePairTicket, isValidPairingCode, normalizePairingCode, PAIR_TICKET_PREFIX } from "./core/pairing";
 import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
 import { createObsidianTransport, ObsidianSyncEngine } from "./obsidian/syncEngine";
@@ -54,8 +56,12 @@ export default class SelfHostedSyncPlugin extends Plugin {
 
   private statusBarEl: HTMLElement | null = null;
   private debounceTimer: number | null = null;
+  private followUpTimer: number | null = null;
   private pollTimer: number | null = null;
   private lastResumeSyncAt = 0;
+  private pendingBackgroundSync = false;
+  private consecutiveBgFailures = 0;
+  private lastNotifiedBgErrorKey = "";
 
   async onload(): Promise<void> {
     await this.loadPluginData();
@@ -222,6 +228,10 @@ export default class SelfHostedSyncPlugin extends Plugin {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.followUpTimer !== null) {
+      window.clearTimeout(this.followUpTimer);
+      this.followUpTimer = null;
+    }
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -284,6 +294,58 @@ export default class SelfHostedSyncPlugin extends Plugin {
     this.statusBarEl.toggleClass("is-error", isError);
   }
 
+  private notifyBackgroundError(err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    const lower = msg.toLowerCase();
+
+    let key: string | null = null;
+    let noticeText = "";
+    let immediate = false;
+
+    if (err instanceof WrongPassphraseError) {
+      key = "wrong-passphrase";
+      noticeText = `Sync paused: ${msg}`;
+      immediate = true;
+    } else if (err instanceof QuotaExceededError) {
+      key = "quota-exceeded";
+      noticeText = `Sync failed (storage quota exceeded): ${msg}`;
+      immediate = true;
+    } else if (
+      lower.includes("http 401") ||
+      lower.includes("http 403") ||
+      lower.includes("revoked") ||
+      lower.includes("account is disabled")
+    ) {
+      key = "auth-error";
+      noticeText = `Sync authentication error (check Settings): ${msg}`;
+      immediate = true;
+    } else {
+      this.consecutiveBgFailures++;
+      if (this.consecutiveBgFailures >= 3) {
+        key = `transient:${msg.slice(0, 80)}`;
+        noticeText = `Background sync failed ${this.consecutiveBgFailures} times in a row: ${msg}`;
+        immediate = true;
+      }
+    }
+
+    if (immediate && key && this.lastNotifiedBgErrorKey !== key) {
+      this.lastNotifiedBgErrorKey = key;
+      new Notice(noticeText, 8000);
+    }
+  }
+
+  private scheduleFollowUpSync(): void {
+    if (this.followUpTimer !== null) {
+      window.clearTimeout(this.followUpTimer);
+    }
+    this.followUpTimer = window.setTimeout(() => {
+      this.followUpTimer = null;
+      if (this.isConfigured() && !this.engine.isSyncing()) {
+        void this.triggerSync(false);
+      }
+    }, 250);
+  }
+
   async triggerSync(manual: boolean): Promise<void> {
     if (!this.data.settings.serverUrl || !this.data.settings.authToken) {
       if (manual) {
@@ -298,13 +360,22 @@ export default class SelfHostedSyncPlugin extends Plugin {
       return;
     }
     if (this.engine.isSyncing()) {
-      if (manual) new Notice("Sync is already in progress.");
+      if (manual) {
+        new Notice("Sync is already in progress.");
+      } else {
+        this.pendingBackgroundSync = true;
+      }
       return;
     }
 
+    this.pendingBackgroundSync = false;
     this.setStatus("Sync: syncing...");
+    let succeeded = false;
     try {
       const summary = await this.engine.syncNow(manual);
+      succeeded = true;
+      this.consecutiveBgFailures = 0;
+      this.lastNotifiedBgErrorKey = "";
       this.setStatus(`Sync (${this.data.settings.vaultId}): rev ${summary.rev}`);
       if (summary.conflicts > 0) {
         new Notice(
@@ -326,8 +397,14 @@ export default class SelfHostedSyncPlugin extends Plugin {
       if (manual && summary.oversizedFiles.length > 0) {
         const sample = summary.oversizedFiles.slice(0, 3).join(", ");
         const extra = summary.oversizedFiles.length > 3 ? ` (+${summary.oversizedFiles.length - 3} more)` : "";
+        const serverLimitMB = summary.serverMaxBlobBytes
+          ? Math.round((summary.serverMaxBlobBytes / (1024 * 1024)) * 10) / 10
+          : undefined;
+        const limitHint = serverLimitMB
+          ? `${this.data.settings.maxNonTextMB} MB attachment / ${serverLimitMB} MB server limit`
+          : `${this.data.settings.maxNonTextMB} MB limit`;
         new Notice(
-          `Skipped ${summary.oversizedFiles.length} file(s) over ${this.data.settings.maxNonTextMB} MB limit (kept locally, not deleted): ${sample}${extra}`,
+          `Skipped ${summary.oversizedFiles.length} file(s) over ${limitHint} (kept locally, not deleted): ${sample}${extra}`,
           8000
         );
       }
@@ -342,15 +419,21 @@ export default class SelfHostedSyncPlugin extends Plugin {
       }
       if (err instanceof ServerRollbackError) {
         this.setStatus("Sync: rollback halted", true);
-        new Notice(
-          `${err.message} Open Self Devices Sync settings to reset baseline and merge safely.`,
-          10000
-        );
+        if (this.lastNotifiedBgErrorKey !== "server-rollback" || manual) {
+          this.lastNotifiedBgErrorKey = "server-rollback";
+          new Notice(
+            `${err.message} Open Self Devices Sync settings to reset baseline and merge safely.`,
+            10000
+          );
+        }
         return;
       }
       if (err instanceof SyncSecurityError) {
         this.setStatus("Sync: security halt", true);
-        new Notice(err.message, 10000);
+        if (this.lastNotifiedBgErrorKey !== `security:${err.message}` || manual) {
+          this.lastNotifiedBgErrorKey = `security:${err.message}`;
+          new Notice(err.message, 10000);
+        }
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -359,6 +442,12 @@ export default class SelfHostedSyncPlugin extends Plugin {
         new Notice(`Sync failed: ${msg}`, 6000);
       } else {
         console.error(`[${this.manifest.id}] background sync error:`, err);
+        this.notifyBackgroundError(err);
+      }
+    } finally {
+      if (succeeded && (this.pendingBackgroundSync || this.engine.isLocalDirty())) {
+        this.pendingBackgroundSync = false;
+        this.scheduleFollowUpSync();
       }
     }
   }
