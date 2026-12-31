@@ -62,7 +62,7 @@ This document is the authoritative contract between `self-devices-sync-server` (
   - Marks the vault `disconnected` (sync stops with `410 Gone`; archive retained for `DISCONNECTED_RETENTION_DAYS`, default 30 days).
 
 ### 2.3 Manifest & Rollback Detection
-- `GET /api/vaults/{vault}/manifest?base_rev={N}`
+- `GET /api/vaults/{vault}/manifest?base_rev={N}&known_rev={N}`
   - `200 OK`:
 ```json
 {
@@ -90,6 +90,7 @@ This document is the authoritative contract between `self-devices-sync-server` (
   ]
 }
 ```
+  - `known_rev` (optional): when it equals the vault's current `rev`, the reply is still `200 OK` with all metadata above, but adds `"unchanged": true` and sends `"files": []`. Clients must not plan a sync against that empty list. Send it only for idle polls with no local changes; missing, invalid, or outdated values return the full list. Servers up to 0.3.1 ignore the parameter and always return the full list.
   - `404 Not Found`: Vault does not exist.
   - `410 Gone`: Vault was disconnected on the server (`{"error": "vault_disconnected"}`).
   - Clients halt sync with a rollback warning if `manifest.rev < local.baseRev` or `base_rev_created_at` diverges from the locally recorded timestamp. The user then chooses:
@@ -97,7 +98,16 @@ This document is the authoritative contract between `self-devices-sync-server` (
     - **Merge With Server**: diverging files keep the server version, and the local version is saved as a conflict copy.
   - On a first connection (no pins yet), a client that has an encryption passphrase or E2EE mode configured refuses a plaintext vault until the user explicitly confirms it.
 
-### 2.4 Blobs (Per-User Isolated CAS)
+### 2.4 Waiting for Changes (Long Polling)
+- `GET /api/vaults/{vault}/changes?known_rev={N}&wait={seconds}`
+  - Replies as soon as the vault's revision differs from `known_rev`, or after `wait` seconds (default and maximum 25).
+  - `200 OK`: `{ "rev": 4, "changed": true }`. The reply carries no file data; the client then runs a normal sync.
+  - `400 Bad Request`: missing or invalid `known_rev` / `wait`. `404` / `410`: same meaning as for the manifest. `503 Service Unavailable`: the server is shutting down; retry later.
+  - Servers that support it send `"long_poll_seconds": 25` in the manifest. Clients must not call the endpoint without it.
+  - Clients keep at most one request open, space the syncs it triggers by at least 15 seconds, and back off when requests fail or a sync does not advance their revision. A regular manifest poll still runs at least every 5 minutes, because only the manifest carries the data for rollback and encryption checks.
+  - Reverse proxies in front of the server must allow a response to take more than 25 seconds (the defaults of nginx, Caddy, Cloudflare, and Tailscale Serve do).
+
+### 2.5 Blobs (Per-User Isolated CAS)
 - `POST /api/vaults/{vault}/blobs/missing`
   - Request: `{ "hashes": ["<sha256>", ...] }`
   - `200 OK`: `{ "missing": ["<sha256>", ...] }` (existing hits refresh blob `mtime` for GC grace-period safety).
@@ -111,7 +121,7 @@ This document is the authoritative contract between `self-devices-sync-server` (
   - `200 OK`: Raw bytes (`Content-Type: application/octet-stream`, `Cache-Control: private, max-age=31536000, immutable`, `ETag: "<hash>"`).
   - `404 Not Found`: Blob missing or belongs to another user.
 
-### 2.5 Optimistic-Lock Commit
+### 2.6 Optimistic-Lock Commit
 - `POST /api/vaults/{vault}/commit`
   - Request:
 ```json
@@ -144,12 +154,12 @@ This document is the authoritative contract between `self-devices-sync-server` (
   - `410 Gone`: Vault is disconnected.
   - `400 Bad Request`: Invalid path (including `.git` segments), missing blob, duplicate path, empty changes, or E2EE policy violation.
 
-### 2.6 Revision History
+### 2.7 Revision History
 - `GET /api/vaults/{vault}/revisions?limit=50&offset=0`
 - `GET /api/vaults/{vault}/revisions/{rev}`
 - `GET /api/vaults/{vault}/history?path=<url-encoded-wire-path>&limit=50` (for E2EE vaults, clients pass `encryptPathId(plainPath)` after checking the pinned encryption parameters, and verify each downloaded version against its `enc_meta`).
 
-### 2.7 Self-Service (`/api/me/*`) & Admin (`/api/admin/*`) Management
+### 2.8 Self-Service (`/api/me/*`) & Admin (`/api/admin/*`) Management
 - Self-service: `GET /api/me/profile`, `POST /api/me/pairing-codes`, `GET /api/me/devices`, `DELETE /api/me/devices/{id}`, `GET /api/me/vaults`, `POST /api/me/vaults/{vault}/disconnect`, `DELETE /api/me/vaults/{vault}/purge`, `GET /api/me/storage`.
 - Admin-only: `GET /api/admin/storage` (includes `git_mirror_push_status`), `POST /api/admin/gc[?dry_run=true][&force=true]` (respects 24-hour grace period unless `force=true`), `GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, and admin device/vault management endpoints.
 

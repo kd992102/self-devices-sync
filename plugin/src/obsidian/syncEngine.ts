@@ -90,6 +90,9 @@ export class ObsidianSyncEngine {
   /** Set when the last sync stopped because a plaintext vault needs explicit confirmation. */
   public needsPlaintextConfirmation = false;
 
+  /** Advertised by the server's last manifest; 0 means it does not support waiting for changes. */
+  public longPollSeconds = 0;
+
   constructor(
     private readonly app: App,
     private readonly pluginId: string,
@@ -109,6 +112,22 @@ export class ObsidianSyncEngine {
 
   markLocalDirty(): void {
     this.localDirty = true;
+  }
+
+  currentTargetKey(): string {
+    const s = this.getSettings();
+    return `${s.serverUrl.trim().replace(/\/+$/, "")}::${s.vaultId.trim()}`;
+  }
+
+  /** Long-polls the server. Independent of syncNow, so it never blocks or delays a sync. */
+  async waitForRemoteRev(knownRev: number, seconds: number): Promise<number | null> {
+    const serverBefore = this.getSettings().serverUrl.trim().replace(/\/+$/, "");
+    const rev = await this.buildClient().waitForChange(knownRev, seconds);
+    const serverAfter = this.getSettings().serverUrl.trim().replace(/\/+$/, "");
+    if (rev === null && serverBefore === serverAfter) {
+      this.longPollSeconds = 0;
+    }
+    return rev;
   }
 
   clearCryptoCache(): void {
@@ -477,7 +496,10 @@ export class ObsidianSyncEngine {
     const client = this.buildClient();
     const plainCodec = new PlainBlobCodec();
 
-    const remoteManifest = await client.getManifest(state.baseRev);
+    // Idle polls only need to know whether the revision moved, not the whole file list.
+    const knownRev = !forceFullScan && !this.localDirty && state.baseRev > 0 ? state.baseRev : 0;
+    const remoteManifest = await client.getManifest(state.baseRev, knownRev);
+    this.longPollSeconds = Math.min(60, Math.max(0, Number(remoteManifest.long_poll_seconds) || 0));
     if (state.vaultUid && remoteManifest.vault_uid && state.vaultUid !== remoteManifest.vault_uid) {
       throw new VaultDisconnectedError(settings.vaultId, "vault_recreated");
     }
@@ -533,12 +555,17 @@ export class ObsidianSyncEngine {
         : undefined;
     const activeFilterOpts = this.buildFilterOptions(settings, effectiveMaxBlobBytes);
 
-    // Zero-disk-I/O fast path for idle background polls
+    // An unchanged reply carries no file list. Planning against it would look like every remote file
+    // had vanished, so refuse one that does not match what was asked.
+    if (remoteManifest.unchanged && (knownRev === 0 || remoteManifest.rev !== knownRev)) {
+      throw new Error("Server sent an unexpected 'unchanged' manifest. Sync stopped to protect local notes.");
+    }
+
+    // Zero-disk-I/O fast path for idle background polls. An edit made while the poll was in flight
+    // leaves localDirty set, so the follow-up sync picks it up with a full manifest.
     if (
-      !forceFullScan &&
-      !this.localDirty &&
-      state.baseRev > 0 &&
-      remoteManifest.rev === state.baseRev
+      remoteManifest.unchanged ||
+      (knownRev > 0 && !this.localDirty && remoteManifest.rev === knownRev)
     ) {
       const trackedCount = Object.keys(state.baseManifest).length;
       return {

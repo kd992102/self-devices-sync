@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TFile } from "obsidian";
-import { HttpRequestOptions, HttpResponse, ServerRollbackError, SyncSecurityError } from "../core/client";
+import { HttpRequestOptions, HttpResponse, ServerRollbackError, SyncApiClient, SyncSecurityError } from "../core/client";
 import { PlainBlobCodec } from "../core/codec";
 import { BLOB_OVERHEAD_BYTES, createNewVaultCryptoParams } from "../core/crypto";
 import { PluginSettings, RemoteFileEntry, RemoteManifest, SyncState } from "../core/types";
@@ -121,6 +121,14 @@ class FakeSyncServer {
   public files = new Map<string, RemoteFileEntry>();
   public blobs = new Map<string, Uint8Array>();
   public historyQueries: string[] = [];
+  /** false simulates a server older than the known_rev parameter. */
+  public supportsKnownRev = true;
+  public manifestLog: Array<{ knownRev: number; filesSent: number }> = [];
+  public onBeforeManifest?: () => void;
+  /** undefined simulates a server without the /changes endpoint. */
+  public longPollSeconds: number | undefined = undefined;
+  public changesQueries: string[] = [];
+  public holdChanges?: Promise<void>;
   public onBeforeDownload?: (hash: string) => Promise<void> | void;
   public onBeforeUpload?: (hash: string, bytes: Uint8Array) => Promise<void> | void;
   public onBeforeCommit?: (baseRev: number) => Promise<void> | void;
@@ -137,7 +145,10 @@ class FakeSyncServer {
     });
 
     if (req.method === "GET" && path.endsWith("/manifest")) {
+      this.onBeforeManifest?.();
       const baseRevParam = Number(url.searchParams.get("base_rev") || "0");
+      const knownRev = Number(url.searchParams.get("known_rev") || "0");
+      const unchanged = this.supportsKnownRev && knownRev > 0 && knownRev === this.rev;
       const manifest: RemoteManifest = {
         vault: "Notes",
         vault_uid: this.vaultUid,
@@ -148,9 +159,19 @@ class FakeSyncServer {
         updated_at: this.revCreatedAt.get(this.rev) ?? "2026-12-30T00:00:00Z",
         base_rev_created_at: baseRevParam > 0 ? this.revCreatedAt.get(baseRevParam) : undefined,
         max_blob_bytes: this.maxBlobBytes,
-        files: Array.from(this.files.values())
+        ...(this.longPollSeconds ? { long_poll_seconds: this.longPollSeconds } : {}),
+        ...(unchanged ? { unchanged: true } : {}),
+        files: unchanged ? [] : Array.from(this.files.values())
       };
+      this.manifestLog.push({ knownRev, filesSent: manifest.files.length });
       return jsonRes(200, manifest);
+    }
+
+    if (req.method === "GET" && path.endsWith("/changes") && this.longPollSeconds) {
+      this.changesQueries.push(url.search);
+      await this.holdChanges;
+      const known = Number(url.searchParams.get("known_rev"));
+      return jsonRes(200, { rev: this.rev, changed: this.rev !== known });
     }
 
     if (req.method === "GET" && path.endsWith("/history")) {
@@ -268,6 +289,7 @@ function makeHarness(overrides?: Partial<PluginSettings>, configDir = ".obsidian
     autoSyncOnEdit: true,
     debounceSeconds: 3,
     pollIntervalSeconds: 30,
+    instantUpdates: true,
     ...(overrides ?? {})
   };
   const state: SyncState = {
@@ -902,5 +924,168 @@ describe("E2EE downgrade protection outside regular sync", () => {
     await expect(
       engine.downloadHistoryVersion("secret.md", { hash: entry.hash, encryption: "none" })
     ).rejects.toBeInstanceOf(SyncSecurityError);
+  });
+});
+
+describe("Lightweight background polling (known_rev)", () => {
+  async function syncedHarness(overrides?: Partial<PluginSettings>) {
+    const h = makeHarness(overrides);
+    h.fakeApp.putFile("a.md", "a-v1");
+    h.fakeApp.putFile("b.md", "b-v1");
+    await h.engine.syncNow(true);
+    h.server.manifestLog = [];
+    return h;
+  }
+
+  it("does not transfer the file list when an idle poll finds nothing new", async () => {
+    const { server, engine, state } = await syncedHarness();
+    const res = await engine.syncNow(false);
+    expect(res.noop).toBe(true);
+    expect(res.remoteActive).toBe(2);
+    expect(server.manifestLog).toEqual([{ knownRev: 1, filesSent: 0 }]);
+    expect(Object.keys(state.baseManifest).sort()).toEqual(["a.md", "b.md"]);
+  });
+
+  it("receives the full list and downloads as soon as the server has a new revision", async () => {
+    const { fakeApp, server, engine } = await syncedHarness();
+    await putRemoteFile(server, "c.md", new TextEncoder().encode("from another device"));
+    const res = await engine.syncNow(false);
+    expect(server.manifestLog).toEqual([{ knownRev: 1, filesSent: 3 }]);
+    expect(res.downloaded).toBe(1);
+    expect(fakeApp.getText("c.md")).toBe("from another device");
+  });
+
+  it("requests the full list for manual syncs and when there are local edits", async () => {
+    const { fakeApp, server, engine } = await syncedHarness();
+    await engine.syncNow(true);
+    fakeApp.putFile("a.md", "a-v2");
+    engine.markLocalDirty();
+    const res = await engine.syncNow(false);
+    expect(res.uploaded).toBe(1);
+    expect(server.manifestLog).toEqual([
+      { knownRev: 0, filesSent: 2 },
+      { knownRev: 0, filesSent: 2 }
+    ]);
+  });
+
+  it("neither loses nor mis-plans an edit made while an unchanged poll is in flight", async () => {
+    const { fakeApp, server, engine } = await syncedHarness();
+    server.onBeforeManifest = () => {
+      fakeApp.putFile("a.md", "typed during poll");
+      engine.markLocalDirty();
+    };
+    const poll = await engine.syncNow(false);
+    expect(poll.noop).toBe(true);
+    expect(server.rev).toBe(1);
+    expect(engine.isLocalDirty()).toBe(true);
+
+    server.onBeforeManifest = undefined;
+    const next = await engine.syncNow(false);
+    expect(next.uploaded).toBe(1);
+    expect(next.conflicts).toBe(0);
+    expect(server.rev).toBe(2);
+  });
+
+  it("keeps working with servers that ignore known_rev", async () => {
+    const { server, engine } = await syncedHarness();
+    server.supportsKnownRev = false;
+    const res = await engine.syncNow(false);
+    expect(res.noop).toBe(true);
+    expect(server.manifestLog).toEqual([{ knownRev: 1, filesSent: 2 }]);
+  });
+
+  it("still detects diverged history and E2EE downgrades on unchanged polls", async () => {
+    const plain = await syncedHarness();
+    plain.server.revCreatedAt.set(1, "2026-12-30T09:59:59Z");
+    await expect(plain.engine.syncNow(false)).rejects.toBeInstanceOf(ServerRollbackError);
+
+    const passphrase = "correct-horse-battery-staple";
+    const params = createNewVaultCryptoParams(passphrase);
+    const enc = makeHarness({ encryptionMode: "aes-256-gcm", encryptionPassphrase: passphrase });
+    enc.server.encryptionMode = "aes-256-gcm";
+    enc.server.kdfSalt = params.kdf_salt;
+    enc.server.keyCheck = params.key_check;
+    enc.fakeApp.putFile("secret.md", "secret");
+    await enc.engine.syncNow(true);
+    enc.server.encryptionMode = "none";
+    await expect(enc.engine.syncNow(false)).rejects.toBeInstanceOf(SyncSecurityError);
+  });
+
+  it("rejects an 'unchanged' reply that was not asked for or names another revision", async () => {
+    const { fakeApp, server, engine } = await syncedHarness();
+    const transport = server.transport;
+    server.transport = async (req) => {
+      const res = await transport(req);
+      if (!req.url.includes("/manifest")) return res;
+      return { ...res, json: { ...(res.json as object), unchanged: true, files: [] } };
+    };
+    const rebuilt = new ObsidianSyncEngine(
+      (engine as any).app,
+      "self-devices-sync",
+      (engine as any).getSettings,
+      (engine as any).getState,
+      async () => {},
+      () => server.transport
+    );
+    await expect(rebuilt.syncNow(true)).rejects.toThrow(/unchanged/i);
+    expect(server.rev).toBe(1);
+
+    await rebuilt.syncNow(true).catch(() => undefined);
+    (rebuilt as any).localDirty = false;
+    server.rev = 2;
+    server.revCreatedAt.set(2, "2026-12-31T00:00:02Z");
+    await expect(rebuilt.syncNow(false)).rejects.toThrow(/unchanged/i);
+    expect(fakeApp.files.size).toBe(2);
+  });
+});
+
+describe("Waiting for remote changes (long polling)", () => {
+  it("learns support from the manifest and asks with the known revision", async () => {
+    const { fakeApp, server, engine } = makeHarness();
+    fakeApp.putFile("a.md", "a-v1");
+    expect(engine.longPollSeconds).toBe(0);
+    await engine.syncNow(true);
+    expect(engine.longPollSeconds).toBe(0);
+
+    server.longPollSeconds = 25;
+    await engine.syncNow(false);
+    expect(engine.longPollSeconds).toBe(25);
+    expect(await engine.waitForRemoteRev(1, 25)).toBe(1);
+    expect(server.changesQueries).toEqual(["?known_rev=1&wait=25"]);
+  });
+
+  it("does not block uploading a local edit while a request is waiting", async () => {
+    const { fakeApp, server, engine } = makeHarness();
+    server.longPollSeconds = 25;
+    fakeApp.putFile("a.md", "a-v1");
+    await engine.syncNow(true);
+    let release = () => {};
+    server.holdChanges = new Promise((resolve) => (release = resolve));
+    const waiting = engine.waitForRemoteRev(1, 25);
+    expect(engine.isSyncing()).toBe(false);
+
+    fakeApp.putFile("a.md", "a-v2");
+    engine.markLocalDirty();
+    expect((await engine.syncNow(false)).uploaded).toBe(1);
+    release();
+    expect(await waiting).toBe(2);
+  });
+
+  it("tells a missing endpoint, a missing vault and a failure apart", async () => {
+    const reply = (status: number, json: unknown) => {
+      const client = new SyncApiClient("https://sync.example.com", "t", "Notes", async () => ({
+        status,
+        json,
+        arrayBuffer: new ArrayBuffer(0),
+        text: ""
+      }));
+      return client.waitForChange(1, 25);
+    };
+    await expect(reply(404, undefined)).resolves.toBeNull();
+    await expect(reply(404, { error: "vault_not_found" })).resolves.toBe(-1);
+    await expect(reply(410, { error: "vault_disconnected" })).resolves.toBe(-1);
+    await expect(reply(503, { error: "server is shutting down" })).rejects.toThrow(/503/);
+    await expect(reply(200, undefined)).rejects.toThrow(/invalid JSON/);
+    await expect(reply(200, {})).rejects.toThrow(/no revision/);
   });
 });

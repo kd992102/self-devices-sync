@@ -688,3 +688,119 @@ func TestManifestIncludesBaseRevCreatedAtAndRejectsGitPath(t *testing.T) {
 		t.Fatalf("expected ping max_blob_bytes=%d, got %d", 1024*1024, pingRes.MaxBlobBytes)
 	}
 }
+
+func TestManifestKnownRevOmitsUnchangedFileList(t *testing.T) {
+	const token = "super-secret-token-for-known-rev-test"
+	_, h := newTestServer(t, token)
+
+	do := func(method, target string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, target, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s got %d: %s", method, target, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	commit := func(baseRev int, path, content string) {
+		t.Helper()
+		payload := []byte(content)
+		hash := sha256Of(payload)
+		do(http.MethodPut, "/api/vaults/Notes/blobs/"+hash, payload)
+		body, _ := json.Marshal(map[string]any{
+			"base_rev":  baseRev,
+			"device_id": "dev-1",
+			"changes": []map[string]any{
+				{"path": path, "op": "upsert", "hash": hash, "size": len(payload), "mtime_ms": 1000, "is_text": true},
+			},
+		})
+		do(http.MethodPost, "/api/vaults/Notes/commit", body)
+	}
+	manifest := func(query string) (metastore.Manifest, string) {
+		t.Helper()
+		rec := do(http.MethodGet, "/api/vaults/Notes/manifest"+query, nil)
+		var m metastore.Manifest
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			t.Fatalf("decode manifest: %v", err)
+		}
+		return m, rec.Body.String()
+	}
+
+	do(http.MethodPost, "/api/vaults", []byte(`{"vault_id":"Notes"}`))
+	commit(0, "a.md", "first")
+
+	// Same revision: no file list, but every field the client's safety checks rely on is still there.
+	full, _ := manifest("?base_rev=1")
+	m, raw := manifest("?base_rev=1&known_rev=1")
+	if !m.Unchanged || len(m.Files) != 0 || !strings.Contains(raw, `"files":[]`) {
+		t.Fatalf("expected an unchanged manifest with an empty files array, got %s", raw)
+	}
+	if m.Rev != 1 || m.VaultUID == "" || m.VaultUID != full.VaultUID || m.EncryptionMode != full.EncryptionMode ||
+		m.BaseRevCreatedAt == "" || m.BaseRevCreatedAt != full.BaseRevCreatedAt || m.MaxBlobBytes != full.MaxBlobBytes {
+		t.Fatalf("unchanged manifest lost metadata: got %+v, want metadata of %+v", m, full)
+	}
+
+	// No hint, or an unusable one: always the full list.
+	for _, query := range []string{"", "?known_rev=", "?known_rev=0", "?known_rev=-1", "?known_rev=abc", "?known_rev=2"} {
+		if m, raw := manifest(query); m.Unchanged || len(m.Files) != 1 {
+			t.Fatalf("manifest%s: expected the full list, got %s", query, raw)
+		}
+	}
+
+	// A new revision makes the old hint stale.
+	commit(1, "b.md", "second")
+	if m, raw := manifest("?base_rev=1&known_rev=1"); m.Unchanged || m.Rev != 2 || len(m.Files) != 2 {
+		t.Fatalf("expected the full list at rev 2, got %s", raw)
+	}
+}
+
+func TestWaitForChangeEndpoint(t *testing.T) {
+	const token = "super-secret-token-for-long-poll-test"
+	_, h := newTestServer(t, token)
+
+	get := func(target, bearer string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var body map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		return rec.Code, body
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/vaults", strings.NewReader(`{"vault_id":"Notes"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register vault got %d", rec.Code)
+	}
+
+	if code, body := get("/api/vaults/Notes/manifest", token); code != http.StatusOK || body["long_poll_seconds"] != float64(25) {
+		t.Fatalf("manifest does not advertise long polling: %d %v", code, body)
+	}
+	if code, body := get("/api/vaults/Notes/changes?known_rev=0&wait=0", token); code != http.StatusOK || body["rev"] != float64(0) || body["changed"] != false {
+		t.Fatalf("unchanged vault: got %d %v", code, body)
+	}
+	if code, body := get("/api/vaults/Notes/changes?known_rev=3", token); code != http.StatusOK || body["rev"] != float64(0) || body["changed"] != true {
+		t.Fatalf("different revision must be answered at once: got %d %v", code, body)
+	}
+	for target, want := range map[string]int{
+		"/api/vaults/Notes/changes":                     http.StatusBadRequest,
+		"/api/vaults/Notes/changes?known_rev=-1":        http.StatusBadRequest,
+		"/api/vaults/Notes/changes?known_rev=0&wait=-1": http.StatusBadRequest,
+		"/api/vaults/Missing/changes?known_rev=0":       http.StatusNotFound,
+	} {
+		if code, body := get(target, token); code != want {
+			t.Fatalf("%s: got %d %v, want %d", target, code, body, want)
+		}
+	}
+	if code, _ := get("/api/vaults/Notes/changes?known_rev=0&wait=0", ""); code != http.StatusUnauthorized {
+		t.Fatalf("missing token: got %d, want 401", code)
+	}
+}

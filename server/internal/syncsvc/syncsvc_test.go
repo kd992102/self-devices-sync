@@ -581,3 +581,165 @@ func TestGCDuringUploadDoesNotDoubleCountQuota(t *testing.T) {
 		t.Fatalf("cached usage = %d, want %d (bytes on disk)", cached, onDisk)
 	}
 }
+
+type waitResult struct {
+	rev int64
+	err error
+}
+
+func newWaitTestService(t *testing.T) *Service {
+	t.Helper()
+	root := t.TempDir()
+	bs, err := blobstore.New(filepath.Join(root, "blobs"), 1024*1024)
+	if err != nil {
+		t.Fatalf("blobstore.New: %v", err)
+	}
+	ms, err := metastore.Open(filepath.Join(root, "sync.db"))
+	if err != nil {
+		t.Fatalf("metastore.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = ms.Close() })
+	return New(bs, ms, nil)
+}
+
+func registerWaitTestVault(t *testing.T, svc *Service, owner string) {
+	t.Helper()
+	if _, _, err := svc.RegisterVaultForUser(context.Background(), owner, "Notes", metastore.RegisterVaultOptions{}); err != nil {
+		t.Fatalf("RegisterVaultForUser: %v", err)
+	}
+}
+
+func commitWaitTestFile(t *testing.T, svc *Service, owner string, baseRev int64) {
+	t.Helper()
+	payload := []byte("content")
+	sum := sha256.Sum256(payload)
+	hash := hex.EncodeToString(sum[:])
+	if _, _, err := svc.PutBlobForUser(context.Background(), owner, hash, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("PutBlobForUser: %v", err)
+	}
+	if _, err := svc.Commit(context.Background(), metastore.CommitInput{
+		OwnerUserID: owner,
+		VaultID:     "Notes",
+		BaseRev:     baseRev,
+		DeviceID:    "dev-1",
+		Changes:     []metastore.Change{{Path: "a.md", Op: "upsert", Hash: hash, Size: int64(len(payload)), MtimeMs: 1000, IsText: true}},
+	}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}
+
+// startWait begins a wait and returns once it is registered with the hub.
+func startWait(t *testing.T, svc *Service, ctx context.Context, owner string, knownRev int64, maxWait time.Duration) <-chan waitResult {
+	t.Helper()
+	done := make(chan waitResult, 1)
+	go func() {
+		rev, err := svc.WaitForRevisionForUser(ctx, owner, "Notes", knownRev, maxWait)
+		done <- waitResult{rev, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for svc.waitingVaults() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("wait never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return done
+}
+
+func (s *Service) waitingVaults() int {
+	s.waiters.mu.Lock()
+	defer s.waiters.mu.Unlock()
+	return len(s.waiters.vaults)
+}
+
+func receiveWait(t *testing.T, done <-chan waitResult) waitResult {
+	t.Helper()
+	select {
+	case res := <-done:
+		return res
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
+		return waitResult{}
+	}
+}
+
+func TestWaitForRevisionWakesOnCommit(t *testing.T) {
+	svc := newWaitTestService(t)
+	owner := metastore.DefaultOwnerID
+	registerWaitTestVault(t, svc, owner)
+
+	first := startWait(t, svc, context.Background(), owner, 0, time.Minute)
+	second := startWait(t, svc, context.Background(), owner, 0, time.Minute)
+	// The commit itself also proves that waiting holds neither a lock nor the only DB connection.
+	commitWaitTestFile(t, svc, owner, 0)
+	for _, done := range []<-chan waitResult{first, second} {
+		if res := receiveWait(t, done); res.err != nil || res.rev != 1 {
+			t.Fatalf("got rev=%d err=%v, want rev=1", res.rev, res.err)
+		}
+	}
+
+	// A stale known revision is answered at once, in either direction.
+	for _, known := range []int64{0, 7} {
+		rev, err := svc.WaitForRevisionForUser(context.Background(), owner, "Notes", known, time.Minute)
+		if err != nil || rev != 1 {
+			t.Fatalf("known=%d: got rev=%d err=%v, want rev=1", known, rev, err)
+		}
+	}
+	if n := svc.waitingVaults(); n != 0 {
+		t.Fatalf("%d waiter entries leaked", n)
+	}
+}
+
+func TestWaitForRevisionIsScopedToOwner(t *testing.T) {
+	ctx := context.Background()
+	svc := newWaitTestService(t)
+	alice, err := svc.CreateUser(ctx, "alice@example.com", "Alice", "member", 0)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	bob, err := svc.CreateUser(ctx, "bob@example.com", "Bob", "member", 0)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	registerWaitTestVault(t, svc, alice.ID)
+	registerWaitTestVault(t, svc, bob.ID)
+
+	done := startWait(t, svc, ctx, alice.ID, 0, time.Second)
+	commitWaitTestFile(t, svc, bob.ID, 0)
+	if res := receiveWait(t, done); res.err != nil || res.rev != 0 {
+		t.Fatalf("got rev=%d err=%v, want an unchanged rev=0 after the timeout", res.rev, res.err)
+	}
+}
+
+func TestWaitForRevisionEndsEarly(t *testing.T) {
+	owner := metastore.DefaultOwnerID
+	cases := []struct {
+		name string
+		end  func(t *testing.T, svc *Service, cancel context.CancelFunc)
+		want error
+	}{
+		{"disconnect", func(t *testing.T, svc *Service, _ context.CancelFunc) {
+			if _, err := svc.DisconnectVaultForUser(context.Background(), owner, "Notes", 0); err != nil {
+				t.Fatalf("DisconnectVaultForUser: %v", err)
+			}
+		}, metastore.ErrVaultDisconnected},
+		{"client gone", func(_ *testing.T, _ *Service, cancel context.CancelFunc) { cancel() }, context.Canceled},
+		{"shutdown", func(_ *testing.T, svc *Service, _ context.CancelFunc) { svc.StopWaiting() }, ErrShuttingDown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newWaitTestService(t)
+			registerWaitTestVault(t, svc, owner)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := startWait(t, svc, ctx, owner, 0, time.Minute)
+			tc.end(t, svc, cancel)
+			if res := receiveWait(t, done); !errors.Is(res.err, tc.want) {
+				t.Fatalf("got err=%v, want %v", res.err, tc.want)
+			}
+			if n := svc.waitingVaults(); n != 0 {
+				t.Fatalf("%d waiter entries leaked", n)
+			}
+		})
+	}
+}

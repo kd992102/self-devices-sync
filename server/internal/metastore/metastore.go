@@ -116,6 +116,8 @@ type Manifest struct {
 	UpdatedAt        string      `json:"updated_at"`
 	BaseRevCreatedAt string      `json:"base_rev_created_at,omitempty"`
 	MaxBlobBytes     int64       `json:"max_blob_bytes,omitempty"`
+	LongPollSeconds  int         `json:"long_poll_seconds,omitempty"` // Longest wait GET .../changes accepts
+	Unchanged        bool        `json:"unchanged,omitempty"`         // Files was left out: Rev equals the caller's known revision
 	Files            []FileEntry `json:"files"`
 }
 
@@ -1130,6 +1132,12 @@ func (s *Store) GetManifest(ctx context.Context, vaultID string) (*Manifest, err
 }
 
 func (s *Store) GetManifestForUser(ctx context.Context, ownerUserID, vaultID string) (*Manifest, error) {
+	return s.GetManifestIfChangedForUser(ctx, ownerUserID, vaultID, 0)
+}
+
+// GetManifestIfChangedForUser returns the vault manifest, leaving out the file list (and marking the
+// manifest Unchanged) when the vault is still at knownRev. A knownRev of 0 always returns the list.
+func (s *Store) GetManifestIfChangedForUser(ctx context.Context, ownerUserID, vaultID string, knownRev int64) (*Manifest, error) {
 	owner := normalizeOwnerID(ownerUserID)
 	m := &Manifest{
 		OwnerUserID: owner,
@@ -1151,6 +1159,10 @@ func (s *Store) GetManifestForUser(ctx context.Context, ownerUserID, vaultID str
 	}
 	if status != "active" {
 		return nil, ErrVaultDisconnected
+	}
+	if knownRev > 0 && m.Rev == knownRev {
+		m.Unchanged = true
+		return m, nil
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
@@ -1178,6 +1190,26 @@ func (s *Store) GetManifestForUser(ctx context.Context, ownerUserID, vaultID str
 		return nil, err
 	}
 	return m, nil
+}
+
+// GetVaultRevForUser returns the current revision of an active vault without loading its files.
+func (s *Store) GetVaultRevForUser(ctx context.Context, ownerUserID, vaultID string) (int64, error) {
+	var status string
+	var rev int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT status, latest_rev FROM vaults WHERE owner_user_id = ? AND vault_id = ?`,
+		normalizeOwnerID(ownerUserID), vaultID,
+	).Scan(&status, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("query vault revision: %w", err)
+	}
+	if status != "active" {
+		return 0, ErrVaultDisconnected
+	}
+	return rev, nil
 }
 
 func (s *Store) GetRevisionCreatedAtForUser(ctx context.Context, ownerUserID, vaultID string, rev int64) (string, error) {

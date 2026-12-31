@@ -7,6 +7,7 @@ import {
   VaultDisconnectedError
 } from "./core/client";
 import { followUpDelayMs } from "./core/backoff";
+import { ChangeWatcher } from "./core/changeWatcher";
 import { WrongPassphraseError } from "./core/crypto";
 import { decodePairTicket, isValidPairingCode, normalizePairingCode, PAIR_TICKET_PREFIX } from "./core/pairing";
 import { PersistedPluginData, PluginSettings, SyncState } from "./core/types";
@@ -41,7 +42,8 @@ const DEFAULT_SETTINGS: PluginSettings = {
   customIgnorePatterns: [],
   autoSyncOnEdit: true,
   debounceSeconds: 3,
-  pollIntervalSeconds: 30
+  pollIntervalSeconds: 30,
+  instantUpdates: true
 };
 
 const DEFAULT_STATE: SyncState = {
@@ -59,8 +61,11 @@ export default class SelfHostedSyncPlugin extends Plugin {
   private debounceTimer: number | null = null;
   private followUpTimer: number | null = null;
   private pollTimer: number | null = null;
+  private watcher!: ChangeWatcher;
   private lastResumeSyncAt = 0;
+  private lastSuccessfulSyncAt = 0;
   private pendingBackgroundSync = false;
+  private syncHalted = false;
   private consecutiveDeferredSyncs = 0;
   private consecutiveBgFailures = 0;
   private lastNotifiedBgErrorKey = "";
@@ -75,6 +80,14 @@ export default class SelfHostedSyncPlugin extends Plugin {
       () => this.data.state,
       () => this.savePluginData()
     );
+    this.watcher = new ChangeWatcher({
+      waitSeconds: () => this.watchSeconds(),
+      baseRev: () => this.data.state.baseRev,
+      isSyncing: () => this.engine.isSyncing(),
+      targetKey: () => this.engine.currentTargetKey(),
+      waitForRev: (knownRev, seconds) => this.engine.waitForRemoteRev(knownRev, seconds),
+      sync: () => this.triggerSync(false)
+    });
 
     this.addSettingTab(new SelfSyncSettingTab(this.app, this));
 
@@ -141,6 +154,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
     this.registerDomEvent(document, "visibilitychange", () => {
       if (document.visibilityState !== "visible") return;
       if (!this.isConfigured()) return;
+      this.watcher.kick();
       if (this.engine.isSyncing()) return;
       const now = Date.now();
       if (now - this.lastResumeSyncAt < 5000) return;
@@ -226,6 +240,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
   }
 
   onunload(): void {
+    this.watcher?.stop();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -262,6 +277,21 @@ export default class SelfHostedSyncPlugin extends Plugin {
     await this.saveData(this.data);
   }
 
+  /** Restarts the long-poll watcher after switching vaults, changing servers, or toggling settings. */
+  restartWatcher(): void {
+    this.syncHalted = false;
+    this.watcher?.restart();
+  }
+
+  /** Seconds a request may wait for remote changes, or 0 while this device should not be waiting. */
+  private watchSeconds(): number {
+    const s = this.data.settings;
+    if (this.syncHalted || !s.instantUpdates || s.pollIntervalSeconds <= 0 || !this.isConfigured()) return 0;
+    // Mobile systems suspend hidden apps anyway; returning to the app triggers a sync.
+    if (Platform.isMobile && document.visibilityState !== "visible") return 0;
+    return this.engine.longPollSeconds;
+  }
+
   resetPollTimer(): void {
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
@@ -270,11 +300,15 @@ export default class SelfHostedSyncPlugin extends Plugin {
     const sec = this.data.settings.pollIntervalSeconds;
     if (sec > 0) {
       this.pollTimer = window.setInterval(() => {
-        if (this.isConfigured() && !this.engine.isSyncing()) {
-          void this.triggerSync(false);
-        }
+        if (!this.isConfigured() || this.engine.isSyncing()) return;
+        this.watcher.kick();
+        if (!this.engine.isLocalDirty() && this.watcher.coversPoll(this.lastSuccessfulSyncAt)) return;
+        void this.triggerSync(false);
       }, sec * 1000);
       this.registerInterval(this.pollTimer);
+      this.watcher?.kick();
+    } else {
+      this.watcher?.restart();
     }
   }
 
@@ -376,6 +410,8 @@ export default class SelfHostedSyncPlugin extends Plugin {
     try {
       const summary = await this.engine.syncNow(manual);
       succeeded = true;
+      this.syncHalted = false;
+      this.lastSuccessfulSyncAt = Date.now();
       this.consecutiveBgFailures = 0;
       this.lastNotifiedBgErrorKey = "";
       this.consecutiveDeferredSyncs = summary.deferredLocalEdits > 0 ? this.consecutiveDeferredSyncs + 1 : 0;
@@ -427,6 +463,7 @@ export default class SelfHostedSyncPlugin extends Plugin {
         return;
       }
       if (err instanceof ServerRollbackError) {
+        this.syncHalted = true;
         this.setStatus("Sync: rollback halted", true);
         if (this.lastNotifiedBgErrorKey !== "server-rollback" || manual) {
           this.lastNotifiedBgErrorKey = "server-rollback";
@@ -438,12 +475,16 @@ export default class SelfHostedSyncPlugin extends Plugin {
         return;
       }
       if (err instanceof SyncSecurityError) {
+        this.syncHalted = true;
         this.setStatus("Sync: security halt", true);
         if (this.lastNotifiedBgErrorKey !== `security:${err.message}` || manual) {
           this.lastNotifiedBgErrorKey = `security:${err.message}`;
           new Notice(err.message, 10000);
         }
         return;
+      }
+      if (err instanceof WrongPassphraseError) {
+        this.syncHalted = true;
       }
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus("Sync: error", true);
@@ -454,6 +495,11 @@ export default class SelfHostedSyncPlugin extends Plugin {
         this.notifyBackgroundError(err);
       }
     } finally {
+      if (succeeded) {
+        this.watcher.wake();
+      } else if (!this.syncHalted) {
+        this.watcher.kick();
+      }
       if (succeeded && (this.pendingBackgroundSync || this.engine.isLocalDirty())) {
         this.pendingBackgroundSync = false;
         this.scheduleFollowUpSync(followUpDelayMs(this.consecutiveDeferredSyncs));
