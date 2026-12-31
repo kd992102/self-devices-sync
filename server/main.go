@@ -23,8 +23,8 @@ import (
 )
 
 // serverVersion can be overridden at build time via:
-//   go build -ldflags "-X main.serverVersion=0.3.1"
-var serverVersion = "0.3.1"
+//   go build -ldflags "-X main.serverVersion=0.4.0"
+var serverVersion = "0.4.0"
 
 const minAuthTokenLen = 24
 
