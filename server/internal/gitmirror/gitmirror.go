@@ -3,12 +3,15 @@ package gitmirror
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,11 +20,26 @@ import (
 	"obsidian-sync-server/internal/syncsvc"
 )
 
+const (
+	BranchModePerVault = "per-vault"
+	BranchModeMain     = "main"
+)
+
 type Config struct {
 	RootDir     string
 	RemoteURL   string
+	BranchMode  string // "per-vault" (default) or "main" (legacy single-vault)
 	AuthorName  string
 	AuthorEmail string
+}
+
+type PushStatus struct {
+	OwnerUserID string `json:"owner_user_id"`
+	VaultID     string `json:"vault_id"`
+	Branch      string `json:"branch"`
+	Ok          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 // Mirror asynchronously records plain-text sync commits into a standard Git repository per vault.
@@ -30,10 +48,12 @@ type Mirror struct {
 	cfg   Config
 	blobs *blobstore.Store
 
-	queue chan syncsvc.CommitEvent
-	wg    sync.WaitGroup
-	idle  chan struct{}
-	once  sync.Once
+	queue        chan syncsvc.CommitEvent
+	wg           sync.WaitGroup
+	idle         chan struct{}
+	once         sync.Once
+	pushMu       sync.RWMutex
+	pushStatuses map[string]PushStatus
 }
 
 func New(cfg Config, blobs *blobstore.Store) (*Mirror, error) {
@@ -43,6 +63,11 @@ func New(cfg Config, blobs *blobstore.Store) (*Mirror, error) {
 	if cfg.AuthorEmail == "" {
 		cfg.AuthorEmail = "sync@local"
 	}
+	if strings.EqualFold(strings.TrimSpace(cfg.BranchMode), BranchModeMain) {
+		cfg.BranchMode = BranchModeMain
+	} else {
+		cfg.BranchMode = BranchModePerVault
+	}
 	if err := os.MkdirAll(cfg.RootDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create gitmirror root: %w", err)
 	}
@@ -51,13 +76,86 @@ func New(cfg Config, blobs *blobstore.Store) (*Mirror, error) {
 	}
 
 	m := &Mirror{
-		cfg:   cfg,
-		blobs: blobs,
-		queue: make(chan syncsvc.CommitEvent, 256),
+		cfg:          cfg,
+		blobs:        blobs,
+		queue:        make(chan syncsvc.CommitEvent, 256),
+		pushStatuses: make(map[string]PushStatus),
 	}
 	m.wg.Add(1)
 	go m.worker()
 	return m, nil
+}
+
+func sanitizeRefSegment(s string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "vault"
+	}
+	return out
+}
+
+// RemoteBranchName computes a collision-free, valid Git branch name for pushing to a shared remote.
+func RemoteBranchName(ownerUserID, vaultID, branchMode string) string {
+	if strings.EqualFold(strings.TrimSpace(branchMode), BranchModeMain) {
+		return "main"
+	}
+	owner := strings.TrimSpace(ownerUserID)
+	if owner == "" {
+		owner = blobstore.DefaultOwnerID
+	}
+	sum := sha256.Sum256([]byte(owner + "\x00" + vaultID))
+	suffix := hex.EncodeToString(sum[:4])
+	return fmt.Sprintf("vaults/%s-%s-%s", sanitizeRefSegment(owner), sanitizeRefSegment(vaultID), suffix)
+}
+
+func (m *Mirror) PushStatuses() []PushStatus {
+	m.pushMu.RLock()
+	defer m.pushMu.RUnlock()
+	out := make([]PushStatus, 0, len(m.pushStatuses))
+	for _, st := range m.pushStatuses {
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OwnerUserID != out[j].OwnerUserID {
+			return out[i].OwnerUserID < out[j].OwnerUserID
+		}
+		return out[i].VaultID < out[j].VaultID
+	})
+	return out
+}
+
+func (m *Mirror) recordPushStatus(ownerUserID, vaultID, branch string, err error) {
+	owner := ownerUserID
+	if owner == "" {
+		owner = blobstore.DefaultOwnerID
+	}
+	st := PushStatus{
+		OwnerUserID: owner,
+		VaultID:     vaultID,
+		Branch:      branch,
+		Ok:          err == nil,
+		UpdatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+	if err != nil {
+		st.Error = err.Error()
+	}
+	m.pushMu.Lock()
+	m.pushStatuses[owner+"\x00"+vaultID] = st
+	m.pushMu.Unlock()
 }
 
 func (m *Mirror) OnCommit(event syncsvc.CommitEvent) {
@@ -262,8 +360,12 @@ func (m *Mirror) processEvent(ev syncsvc.CommitEvent) error {
 		if _, err := m.runGit(ctx, dir, "remote", "set-url", "origin", m.cfg.RemoteURL); err != nil {
 			_, _ = m.runGit(ctx, dir, "remote", "add", "origin", m.cfg.RemoteURL)
 		}
-		if _, err := m.runGit(ctx, dir, "push", "-u", "origin", "main"); err != nil {
-			log.Printf("[gitmirror] warning: push failed for vault=%s: %v", ev.VaultID, err)
+		branch := RemoteBranchName(ev.OwnerUserID, ev.VaultID, m.cfg.BranchMode)
+		refspec := "HEAD:refs/heads/" + branch
+		_, pushErr := m.runGit(ctx, dir, "push", "origin", refspec)
+		m.recordPushStatus(ev.OwnerUserID, ev.VaultID, branch, pushErr)
+		if pushErr != nil {
+			log.Printf("[gitmirror] warning: push failed for vault=%s branch=%s: %v", ev.VaultID, branch, pushErr)
 		}
 	}
 	return nil

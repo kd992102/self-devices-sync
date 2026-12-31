@@ -22,10 +22,11 @@ import (
 	"obsidian-sync-server/internal/syncsvc"
 )
 
-const (
-	serverVersion   = "0.4.0"
-	minAuthTokenLen = 24
-)
+// serverVersion can be overridden at build time via:
+//   go build -ldflags "-X main.serverVersion=0.3.0"
+var serverVersion = "0.3.0"
+
+const minAuthTokenLen = 24
 
 var insecurePlaceholderTokens = map[string]bool{
 	"change-me-to-a-strong-random-token": true,
@@ -68,6 +69,7 @@ type Config struct {
 	MaxBlobBytes               int64
 	GitMirrorEnabled           bool
 	GitMirrorRemote            string
+	GitMirrorBranchMode        string
 	PluginDistDir              string
 	DisconnectedRetentionDays  int
 	RevokedDeviceRetentionDays int
@@ -152,6 +154,7 @@ func loadConfig() Config {
 		MaxBlobBytes:               maxBlobBytes,
 		GitMirrorEnabled:           parseBoolEnv("GIT_MIRROR_ENABLED", true),
 		GitMirrorRemote:            strings.TrimSpace(os.Getenv("GIT_MIRROR_REMOTE")),
+		GitMirrorBranchMode:        strings.TrimSpace(os.Getenv("GIT_MIRROR_BRANCH_MODE")),
 		PluginDistDir:              pluginDistDir,
 		DisconnectedRetentionDays:  retentionDays,
 		RevokedDeviceRetentionDays: revokedDeviceDays,
@@ -183,8 +186,9 @@ func main() {
 	var mirror *gitmirror.Mirror
 	if cfg.GitMirrorEnabled {
 		m, err := gitmirror.New(gitmirror.Config{
-			RootDir:   filepath.Join(cfg.DataDir, "git-mirror"),
-			RemoteURL: cfg.GitMirrorRemote,
+			RootDir:    filepath.Join(cfg.DataDir, "git-mirror"),
+			RemoteURL:  cfg.GitMirrorRemote,
+			BranchMode: cfg.GitMirrorBranchMode,
 		}, blobs)
 		if err != nil {
 			log.Printf("warning: gitmirror disabled (%v)", err)
@@ -229,11 +233,16 @@ func main() {
 
 	retention := time.Duration(cfg.DisconnectedRetentionDays) * 24 * time.Hour
 	revokedRetention := time.Duration(cfg.RevokedDeviceRetentionDays) * 24 * time.Hour
+	var pushStatusFn func() any
+	if mirror != nil {
+		pushStatusFn = func() any { return mirror.PushStatuses() }
+	}
 	httpSrv := api.NewWithOptions(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.DataDir, cfg.PluginDistDir, retention, svc, api.Options{
 		AuthMode:          cfg.AuthMode,
 		CFVerifier:        cfVer,
 		RevokedRetention:  revokedRetention,
 		TrustProxyHeaders: cfg.TrustProxyHeaders,
+		GitPushStatuses:   pushStatusFn,
 	})
 
 	// Background scheduler: purges expired disconnected vaults (30d) & revoked device records (3d)

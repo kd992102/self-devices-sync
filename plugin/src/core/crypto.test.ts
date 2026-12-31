@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   createNewVaultCryptoParams,
+  createNewVaultCryptoParamsAsync,
   ENC_PATH_PREFIX,
+  KDF_ITERATIONS,
+  KDF_SALT_V2_PREFIX,
+  LEGACY_KDF_ITERATIONS,
+  parseKdfSalt,
   VaultCryptoSession,
   WrongPassphraseError
 } from "./crypto";
 
 describe("Zero-Knowledge E2EE VaultCryptoSession", () => {
-  // Use reduced iterations in unit tests for speed while testing exact PBKDF2/HKDF/AES-GCM logic
+  // Use reduced iterations in fast unit tests while also covering full 600k WebCrypto & 210k legacy compat
   const TEST_ITERS = 2_000;
 
   it("encrypts and decrypts blobs and hides filenames deterministically", () => {
@@ -57,5 +62,32 @@ describe("Zero-Knowledge E2EE VaultCryptoSession", () => {
     const tampered = new Uint8Array(cipherBytes);
     tampered[tampered.length - 1] ^= 0x01;
     expect(() => params.session.decryptBlob(tampered)).toThrow(WrongPassphraseError);
+  });
+
+  it("creates new vaults with OWASP 600,000 PBKDF2-SHA256 iterations asynchronously via WebCrypto", async () => {
+    const params = await createNewVaultCryptoParamsAsync("my-very-strong-passphrase-2026");
+    expect(params.kdf_salt.startsWith(`${KDF_SALT_V2_PREFIX}${KDF_ITERATIONS}:`)).toBe(true);
+    expect(params.session.iterations).toBe(600_000);
+
+    const unlocked = await VaultCryptoSession.create("my-very-strong-passphrase-2026", params.kdf_salt);
+    expect(unlocked.iterations).toBe(600_000);
+    expect(unlocked.verifyKeyCheck(params.key_check)).toBe(true);
+    expect(unlocked.encryptPathId("Notes/hello.md")).toBe(params.session.encryptPathId("Notes/hello.md"));
+  });
+
+  it("remains bit-for-bit compatible with legacy v0.2.0 plain-base64 (210,000 iteration) salts and rejects weak v2 salts", async () => {
+    const legacy = createNewVaultCryptoParams("legacy-vault-passphrase", LEGACY_KDF_ITERATIONS);
+    expect(legacy.kdf_salt.startsWith(KDF_SALT_V2_PREFIX)).toBe(false);
+
+    const unlockedAsync = await VaultCryptoSession.create("legacy-vault-passphrase", legacy.kdf_salt);
+    expect(unlockedAsync.iterations).toBe(LEGACY_KDF_ITERATIONS);
+    expect(unlockedAsync.keyCheckHex).toBe(legacy.key_check);
+
+    const plain = new TextEncoder().encode("existing encrypted note");
+    const { cipherBytes } = legacy.session.encryptBlob(plain);
+    expect(new TextDecoder().decode(unlockedAsync.decryptBlob(cipherBytes))).toBe("existing encrypted note");
+
+    // Reject a compromised server trying to downgrade v2 iterations below 600,000
+    expect(() => parseKdfSalt(`${KDF_SALT_V2_PREFIX}1000:${legacy.kdf_salt}`)).toThrow(/Refusing weak KDF/i);
   });
 });

@@ -493,6 +493,7 @@
               </div>
             </div>
             <div class="disk-bar-track"><div class="disk-bar-fill" id="diskBarFill"></div></div>
+            <div id="gitPushStatusWrap" class="hidden" style="margin-top: 12px;"></div>
           </div>
         </section>
 
@@ -621,6 +622,23 @@
       $("metricBlobs").textContent = formatBytes(svc.blobs_bytes || 0);
       $("metricBlobCount").textContent = `${svc.blob_count || 0} unique blobs`;
       $("metricGit").textContent = formatBytes(svc.git_mirrors_bytes || 0);
+
+      const pushList = (stats && stats.git_mirror_push_status) || [];
+      const pushWrap = $("gitPushStatusWrap");
+      if (pushList.length > 0) {
+        const items = pushList.map((st) => {
+          const pill = st.ok
+            ? `<span class="pill active">OK</span>`
+            : `<span class="pill revoked">Failed</span>`;
+          const errLine = st.error ? ` <span class="error-text">${escapeHtml(st.error)}</span>` : "";
+          return `<div class="muted mono" style="margin-top:4px;">${pill} ${escapeHtml(st.vault_id)} -> ${escapeHtml(st.branch)} (${escapeHtml(formatTime(st.updated_at))})${errLine}</div>`;
+        }).join("");
+        pushWrap.innerHTML = `<div class="metric-label">Git Remote Push Status</div>${items}`;
+        pushWrap.classList.remove("hidden");
+      } else {
+        pushWrap.classList.add("hidden");
+        pushWrap.innerHTML = "";
+      }
     }
 
     function renderDevices(devices) {

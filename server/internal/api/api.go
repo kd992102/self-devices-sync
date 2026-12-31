@@ -33,11 +33,16 @@ type CFVerifier interface {
 	VerifyRequest(r *http.Request) (*cfauth.Claims, error)
 }
 
+type GitPushStatusProvider interface {
+	PushStatuses() any
+}
+
 type Options struct {
 	AuthMode          string
 	CFVerifier        CFVerifier
 	RevokedRetention  time.Duration
 	TrustProxyHeaders bool
+	GitPushStatuses   func() any
 }
 
 type principalKey struct{}
@@ -73,6 +78,7 @@ type Server struct {
 	retention         time.Duration
 	revokedRetention  time.Duration
 	svc               *syncsvc.Service
+	gitPushStatuses   func() any
 	pairing           *pairing.Manager
 	authLimiter       *authFailureLimiter
 	pairLimiter       *authFailureLimiter
@@ -106,6 +112,7 @@ func NewWithOptions(version, authToken string, gitMirrorEnabled bool, dataDir, p
 		retention:         retention,
 		revokedRetention:  revokedRet,
 		svc:               svc,
+		gitPushStatuses:   opts.GitPushStatuses,
 		pairing:           pairing.NewManager(),
 		authLimiter:       newAuthFailureLimiter(20, 5*time.Minute),
 		pairLimiter:       newAuthFailureLimiter(5, 10*time.Minute),
@@ -674,7 +681,17 @@ func (s *Server) handleAdminStorage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, stats)
+	if s.gitPushStatuses == nil {
+		writeJSON(w, http.StatusOK, stats)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		*syncsvc.StorageStats
+		GitMirrorPushStatus any `json:"git_mirror_push_status,omitempty"`
+	}{
+		StorageStats:        stats,
+		GitMirrorPushStatus: s.gitPushStatuses(),
+	})
 }
 
 func (s *Server) handleAdminGC(w http.ResponseWriter, r *http.Request) {
