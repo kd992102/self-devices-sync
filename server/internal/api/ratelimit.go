@@ -25,21 +25,39 @@ func newAuthFailureLimiter(maxFailures int, window time.Duration) *authFailureLi
 	}
 }
 
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if first, _, ok := strings.Cut(xff, ","); ok {
-			return strings.TrimSpace(first)
-		}
-		return xff
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func remoteHost(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err == nil && host != "" {
 		return host
 	}
-	return r.RemoteAddr
+	return strings.TrimSpace(remoteAddr)
+}
+
+// resolveClientIP returns the rate-limiting client IP based on deployment mode:
+//   - cloudflare-access: trusts CF-Connecting-IP (set by Cloudflare edge), falling back to RemoteAddr.
+//   - token mode with trustProxy=true: uses the rightmost X-Forwarded-For entry (proxy-appended), then X-Real-IP, then RemoteAddr.
+//   - token mode with trustProxy=false (default): ignores forwarding headers and uses RemoteAddr directly.
+func resolveClientIP(r *http.Request, cloudflareMode bool, trustProxy bool) string {
+	if cloudflareMode {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+			return cfIP
+		}
+		return remoteHost(r.RemoteAddr)
+	}
+	if trustProxy {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := strings.TrimSpace(parts[i]); ip != "" {
+					return ip
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+	}
+	return remoteHost(r.RemoteAddr)
 }
 
 func (l *authFailureLimiter) isBlocked(ip string, now time.Time) bool {

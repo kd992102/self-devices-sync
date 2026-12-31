@@ -21,6 +21,7 @@ export interface RemoteManifest {
   key_check?: string;
   rev: number;
   updated_at: string;
+  base_rev_created_at?: string;
   files: RemoteFileEntry[];
 }
 
@@ -158,6 +159,7 @@ export interface SyncFilterOptions {
   customIgnorePatterns: string[];
   textExtensions?: string[];
   pluginId?: string;
+  configDir?: string;
 }
 
 export interface PluginSettings {
@@ -184,7 +186,11 @@ export interface HashCacheEntry {
 
 export interface SyncState {
   vaultUid?: string;
+  pinnedEncryptionMode?: EncryptionMode;
+  pinnedKdfSalt?: string;
+  pinnedKeyCheck?: string;
   baseRev: number;
+  baseRevCreatedAt?: string;
   baseManifest: Record<string, BaseFileRecord>;
   hashCache: Record<string, HashCacheEntry>;
   lastSyncAt: string;

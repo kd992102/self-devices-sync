@@ -10,8 +10,11 @@
   - Enabling `aes-256-gcm` (or enforcing `REQUIRE_E2EE=true` server-wide) derives per-vault keys exclusively on the client via `PBKDF2-HMAC-SHA256` (210,000 iterations) + `HKDF-SHA256`.
   - Both file bytes (AES-256-GCM with random 96-bit IV) and file paths (deterministic opaque `enc:<HMAC-SHA256>` IDs + AES-256-GCM encrypted `enc_meta`) are encrypted before leaving the device.
   - Passphrases never leave client devices; a non-reversible `key_check` HMAC detects wrong passphrases immediately before decryption.
+  - Clients pin each vault's encryption mode, `kdf_salt`, and `key_check` on first sync to block server-initiated plaintext downgrade attacks, reject mixed plaintext entries in encrypted vaults, and verify decrypted plaintext SHA-256 hashes against `enc_meta` before writing to disk to prevent blob substitution.
+  - **Threat Model Limitations**: Without signed server manifests, a fully compromised server can still attempt a whole-vault rollback to an earlier legitimately encrypted snapshot (detected when `rev` regresses or `base_rev` diverges) or withhold newly uploaded files from other devices (freshness / equivocation attacks).
+- **Git Mirror Hardening**: When `GIT_MIRROR_ENABLED=true`, both the Sync API (`ValidatePath`) and the Git Mirror layer reject any `.git` path segment (case-insensitive) and invoke `git` with `-c core.fsmonitor=false -c core.hooksPath=/dev/null`.
 - **Multi-Tenant Isolation & Quotas**: Each user's vaults, devices, pairing codes, and CAS blob directories (`/data/blobs/users/<user_id>/...`) are strictly isolated with hard per-user disk quotas (`507 Insufficient Storage`).
-- **Bearer Tokens & Rate Limiting**: Per-device tokens carry 256 bits of random entropy (`sds_dev_...`), are stored only as SHA-256 hashes, and can be revoked individually. Failed authentication and pairing attempts are rate-limited (`429 Too Many Requests`).
+- **Bearer Tokens & Rate Limiting**: Per-device tokens carry 256 bits of random entropy (`sds_dev_...`), are stored only as SHA-256 hashes, and can be revoked individually. Failed authentication and pairing attempts are rate-limited (`429 Too Many Requests`). In `cloudflare-access` mode, rate limiting keys on `CF-Connecting-IP`; in `token` mode, forwarding headers are ignored by default unless `TRUST_PROXY_HEADERS=true` is explicitly enabled behind a trusted reverse proxy.
 
 ## Reporting a Vulnerability
 

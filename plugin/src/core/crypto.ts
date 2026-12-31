@@ -12,6 +12,9 @@ export const BLOB_FORMAT_VERSION = 1;
 export const ENC_PATH_PREFIX = "enc:";
 
 const IV_BYTES = 12;
+const GCM_TAG_BYTES = 16;
+/** Per-blob ciphertext framing overhead: 1-byte version + 12-byte IV + 16-byte AES-GCM tag */
+export const BLOB_OVERHEAD_BYTES = 1 + IV_BYTES + GCM_TAG_BYTES;
 const KEY_CHECK_INPUT = utf8ToBytes("self-devices-sync-key-check-v1");
 const INFO_CONTENT = utf8ToBytes("self-devices-sync/content/v1");
 const INFO_PATH = utf8ToBytes("self-devices-sync/path/v1");

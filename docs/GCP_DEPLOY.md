@@ -97,6 +97,26 @@ gcloud compute ssh self-devices-sync --zone=us-west1-b --command="systemctl list
 gcloud compute ssh self-devices-sync --zone=us-west1-b --command="sudo docker exec self-devices-sync-server git -C /data/git-mirror/<vault-id> log -n 10 --oneline"
 ```
 
+### Restore from a Daily SQLite Backup
+
+Daily backups are saved under `/data/backups/sync-YYYYMMDD-HHMMSS.db`. To restore safely:
+
+1. Stop `sync-server` so no writes happen during restore:
+   ```bash
+   sudo docker compose -f /opt/self-devices-sync/docker-compose.oci-prod.yml stop sync-server
+   ```
+2. Replace `sync.db` (and remove stale WAL/SHM files) while preserving permissions:
+   ```bash
+   sudo cp /data/self-devices-sync/sync.db /data/self-devices-sync/sync.db.before-restore
+   sudo rm -f /data/self-devices-sync/sync.db-wal /data/self-devices-sync/sync.db-shm
+   sudo cp /data/backups/sync-<timestamp>.db /data/self-devices-sync/sync.db
+   ```
+3. Start `sync-server` again:
+   ```bash
+   sudo docker compose -f /opt/self-devices-sync/docker-compose.oci-prod.yml start sync-server
+   ```
+4. **Client Rollback Protection**: Connected Obsidian clients automatically detect when the server's revision moved backward (or diverged from their `base_rev`) and halt sync without deleting or reverting local notes. On each device, open **Settings -> Self Devices Sync** and click **Reset Baseline & Merge** to safely merge newer local notes back onto the restored server (divergent edits are preserved as conflict copies).
+
 ### Teardown (Delete All Cloud Resources)
 
 ```bash

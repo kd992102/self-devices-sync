@@ -98,3 +98,34 @@ func TestGitMirrorPlainTextOnlyAndDelete(t *testing.T) {
 		t.Fatalf("expected 2 git commits, got %d:\n%s", len(lines), string(out))
 	}
 }
+
+func TestSafeJoinRejectsGitMetadataPaths(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "vault")
+
+	forbidden := []string{
+		".git",
+		".git/config",
+		".GIT/config",
+		".Git/hooks/pre-commit",
+		"sub/.git/config",
+		"a/b/.GIT/HEAD",
+		"../outside.md",
+	}
+	for _, p := range forbidden {
+		if got, err := safeJoin(base, p); err == nil {
+			t.Fatalf("safeJoin(%q) expected error, got %q", p, got)
+		}
+	}
+
+	allowed := []string{
+		"Notes/hello.md",
+		".gitignore",
+		"docs/.github/workflows/ci.yml",
+		"folder/my.git.notes.md",
+	}
+	for _, p := range allowed {
+		if _, err := safeJoin(base, p); err != nil {
+			t.Fatalf("safeJoin(%q) unexpected error: %v", p, err)
+		}
+	}
+}

@@ -56,8 +56,19 @@ func TestSyncServiceValidationAndHook(t *testing.T) {
 		}
 	}
 
-	// Reject path traversal
-	for _, bad := range []string{"../etc/passwd", "/abs/path.md", "a/../b.md", `win\path.md`, ""} {
+	// Reject path traversal and .git metadata paths (case-insensitive, including nested)
+	for _, bad := range []string{
+		"../etc/passwd",
+		"/abs/path.md",
+		"a/../b.md",
+		`win\path.md`,
+		"",
+		".git",
+		".git/config",
+		".GIT/config",
+		"sub/.git/config",
+		".git/hooks/pre-commit",
+	} {
 		if err := ValidatePath(bad); !errors.Is(err, ErrInvalidPath) {
 			t.Fatalf("expected ErrInvalidPath for %q, got %v", bad, err)
 		}

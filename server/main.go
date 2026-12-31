@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -21,13 +22,42 @@ import (
 	"obsidian-sync-server/internal/syncsvc"
 )
 
-const serverVersion = "0.4.0"
+const (
+	serverVersion   = "0.4.0"
+	minAuthTokenLen = 24
+)
+
+var insecurePlaceholderTokens = map[string]bool{
+	"change-me-to-a-strong-random-token": true,
+	"changeme":                           true,
+	"change-me":                          true,
+	"secret":                             true,
+	"password":                           true,
+	"token":                              true,
+}
+
+func validateAuthConfig(cfg Config) error {
+	tok := strings.TrimSpace(cfg.AuthToken)
+	if tok != "" {
+		if insecurePlaceholderTokens[strings.ToLower(tok)] {
+			return fmt.Errorf("SYNC_AUTH_TOKEN is set to a known insecure placeholder value; generate a strong token with: openssl rand -hex 32")
+		}
+		if len(tok) < minAuthTokenLen {
+			return fmt.Errorf("SYNC_AUTH_TOKEN must be at least %d characters long (got %d); generate one with: openssl rand -hex 32", minAuthTokenLen, len(tok))
+		}
+	}
+	if cfg.AuthMode != api.AuthModeCloudflareAccess && tok == "" {
+		return fmt.Errorf("SYNC_AUTH_TOKEN is required when AUTH_MODE=%q; generate one with: openssl rand -hex 32", cfg.AuthMode)
+	}
+	return nil
+}
 
 type Config struct {
 	ListenAddr                 string
 	DataDir                    string
 	AuthMode                   string
 	AuthToken                  string
+	TrustProxyHeaders          bool
 	CFTeamDomain               string
 	CFAccessAud                string
 	AdminEmails                []string
@@ -110,7 +140,8 @@ func loadConfig() Config {
 		ListenAddr:                 listenAddr,
 		DataDir:                    dataDir,
 		AuthMode:                   authMode,
-		AuthToken:                  os.Getenv("SYNC_AUTH_TOKEN"),
+		AuthToken:                  strings.TrimSpace(os.Getenv("SYNC_AUTH_TOKEN")),
+		TrustProxyHeaders:          parseBoolEnv("TRUST_PROXY_HEADERS", false),
 		CFTeamDomain:               strings.TrimSpace(os.Getenv("CF_TEAM_DOMAIN")),
 		CFAccessAud:                strings.TrimSpace(os.Getenv("CF_ACCESS_AUD")),
 		AdminEmails:                parseCSV(os.Getenv("ADMIN_EMAILS")),
@@ -129,6 +160,9 @@ func loadConfig() Config {
 
 func main() {
 	cfg := loadConfig()
+	if err := validateAuthConfig(cfg); err != nil {
+		log.Fatalf("invalid auth configuration: %v", err)
+	}
 
 	blobs, err := blobstore.New(filepath.Join(cfg.DataDir, "blobs"), cfg.MaxBlobBytes)
 	if err != nil {
@@ -196,9 +230,10 @@ func main() {
 	retention := time.Duration(cfg.DisconnectedRetentionDays) * 24 * time.Hour
 	revokedRetention := time.Duration(cfg.RevokedDeviceRetentionDays) * 24 * time.Hour
 	httpSrv := api.NewWithOptions(serverVersion, cfg.AuthToken, cfg.GitMirrorEnabled, cfg.DataDir, cfg.PluginDistDir, retention, svc, api.Options{
-		AuthMode:         cfg.AuthMode,
-		CFVerifier:       cfVer,
-		RevokedRetention: revokedRetention,
+		AuthMode:          cfg.AuthMode,
+		CFVerifier:        cfVer,
+		RevokedRetention:  revokedRetention,
+		TrustProxyHeaders: cfg.TrustProxyHeaders,
 	})
 
 	// Background scheduler: purges expired disconnected vaults (30d) & revoked device records (3d)

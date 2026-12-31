@@ -48,7 +48,8 @@ export function planSync(
   local: Record<string, LocalFileSnapshot>,
   remote: Record<string, RemoteFileEntry>,
   deviceId: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  excludedLocalPaths?: ReadonlySet<string>
 ): SyncPlan {
   const plan: SyncPlan = {
     uploads: [],
@@ -68,6 +69,12 @@ export function planSync(
   const sortedPaths = Array.from(allPaths).sort();
 
   for (const path of sortedPaths) {
+    // Files that exist locally but are currently excluded (e.g. exceeded maxNonTextMB)
+    // must NEVER be treated as deletions on either side.
+    if (excludedLocalPaths?.has(path)) {
+      continue;
+    }
+
     const b = base[path];
     const l = local[path];
     const r = remote[path];
@@ -101,8 +108,12 @@ export function planSync(
     if (!localChanged && remoteChanged) {
       if (rActive) {
         plan.downloads.push(rActive);
-      } else if (b && l && (rDeleted || !r)) {
+      } else if (b && l && rDeleted) {
+        // Only delete locally when the server explicitly carries a deletion tombstone.
         plan.deleteLocal.push(path);
+      } else if (b && l && !r) {
+        // Missing record without tombstone (e.g. DB rollback/missing entry): preserve & re-upload.
+        plan.uploads.push(l);
       }
       continue;
     }
